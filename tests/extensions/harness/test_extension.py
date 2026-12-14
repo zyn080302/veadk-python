@@ -24,8 +24,8 @@ def test_harness_extension_keeps_enabled_constructor_default() -> None:
 
     assert [plugin.name for plugin in plugins] == [
         "harness_invocation_context_plugin",
-        "harness_compress_plugin",
         "harness_response_verification_plugin",
+        "harness_compress_plugin",
     ]
 
 
@@ -37,8 +37,8 @@ def test_harness_extension_builds_runner_plugins() -> None:
 
     assert [plugin.name for plugin in plugins] == [
         "harness_invocation_context_plugin",
-        "harness_compress_plugin",
         "harness_response_verification_plugin",
+        "harness_compress_plugin",
     ]
 
 

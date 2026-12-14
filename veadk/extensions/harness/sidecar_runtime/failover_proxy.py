@@ -149,7 +149,9 @@ class StableHttpRelay:
                     return
 
                 with response:
-                    self.send_response(response.getcode())
+                    # Preserve origin headers without adding a second Server/Date pair.
+                    # Strict SDK transports reject duplicate singleton headers.
+                    self.send_response_only(response.getcode())
                     for name, value in response.headers.items():
                         if name.lower() not in _HOP_BY_HOP_HEADERS:
                             self.send_header(name, value)

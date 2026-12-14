@@ -59,6 +59,8 @@ def test_sidecar_release_gate_runs_backend_and_frontend_in_parallel() -> None:
         backend_run
     )
     assert "checks=(coverage lifecycle credentials release streaming)" in backend_run
+    assert "tests/extensions/harness/sidecar_runtime/test_sdk_relay.py" in backend_run
+    assert "tests/extensions/harness/test_plugin_dispatch.py" in backend_run
     assert "sidecar-streaming.log" in backend_run
     assert "tests/cli/test_studio_startup_imports.py" in backend_run
     assert "test_deferred_veadk_builtin_tools.py" in backend_run

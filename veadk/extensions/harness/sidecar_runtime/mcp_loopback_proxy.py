@@ -195,7 +195,9 @@ class SidecarMcpHttpRelay:
                             response_session_id,
                             response_session_header,
                         )
-                    self.send_response(response.getcode())
+                    # Preserve origin headers without adding a second Server/Date pair.
+                    # Strict SDK transports reject duplicate singleton headers.
+                    self.send_response_only(response.getcode())
                     for name, value in response.headers.items():
                         lowered = str(name).lower()
                         if lowered not in (

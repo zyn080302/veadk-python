@@ -71,18 +71,20 @@ def build_harness_plugins(
                 profile=profile,
             )
         )
-    if "compressor" in selected:
-        plugins.append(
-            HarnessCompressPlugin(
-                compactor=ToolResultCompactor(compactor_config),
-                store=shared_store,
-                profile=profile,
-            )
-        )
+    # ADK stops callback dispatch at the first replacement result. Record
+    # original tool evidence before the compactor can return a replacement.
     if "hallucination" in selected:
         plugins.append(
             HarnessResponseVerificationPlugin(
                 verifier=FinalResponseVerifier(verifier_config),
+                store=shared_store,
+                profile=profile,
+            )
+        )
+    if "compressor" in selected:
+        plugins.append(
+            HarnessCompressPlugin(
+                compactor=ToolResultCompactor(compactor_config),
                 store=shared_store,
                 profile=profile,
             )

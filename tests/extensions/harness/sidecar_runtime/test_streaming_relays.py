@@ -224,3 +224,31 @@ def test_consumer_disconnect_does_not_block_next_request(kind):
                 assert len(requests) == 2
             finally:
                 conn.close()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("status", (200, 429))
+def test_strict_sdk_transport_accepts_single_origin_headers(kind, status):
+    """LiteLLM's aiohttp transport rejects duplicate Server/Date headers."""
+    import asyncio
+
+    import aiohttp
+
+    with _upstream("chunked", status=status) as (url, _, release, _, requests):
+        release.set()
+        with _relay(kind, url) as (relay, headers):
+            async def consume():
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=5), trust_env=False
+                ) as client:
+                    async with client.post(
+                        relay.url + "?test=stream", data=BODY, headers=headers
+                    ) as response:
+                        assert response.status == status
+                        assert len(response.headers.getall("Server")) == 1
+                        assert len(response.headers.getall("Date")) == 1
+                        assert await response.read() == FIRST + TAIL
+
+            asyncio.run(consume())
+        expected_path = "/fallback" if kind == "fallback" else "/stream"
+        assert requests == [(expected_path + "?test=stream", BODY)]

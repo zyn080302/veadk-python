@@ -203,8 +203,8 @@ def test_build_harness_plugins_uses_shared_store_and_aliases():
 
     assert [plugin.name for plugin in plugins] == [
         "harness_invocation_context_plugin",
-        "harness_compress_plugin",
         "harness_response_verification_plugin",
+        "harness_compress_plugin",
     ]
 
 
@@ -215,8 +215,8 @@ def test_build_harness_plugins_accepts_long_run_control_alias():
 
     assert [plugin.name for plugin in plugins] == [
         "harness_invocation_context_plugin",
-        "harness_compress_plugin",
         "harness_response_verification_plugin",
+        "harness_compress_plugin",
         "harness_long_run_control_plugin",
     ]
 

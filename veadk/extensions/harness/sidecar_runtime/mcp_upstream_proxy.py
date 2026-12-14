@@ -170,7 +170,9 @@ class ManagedMcpUpstreamRelay:
                     if not isinstance(status, int):
                         self._send_unavailable()
                         return
-                    self.send_response(status)
+                    # Preserve origin headers without adding a second Server/Date pair.
+                    # Strict SDK transports reject duplicate singleton headers.
+                    self.send_response_only(status)
                     for name, value in response.headers.items():
                         if name.lower() not in _HOP_BY_HOP_HEADERS:
                             self.send_header(name, value)

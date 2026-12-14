@@ -112,6 +112,7 @@ jobs:
               tests/extensions/harness/test_studio_sidecar.py \
               tests/extensions/harness/test_sidecar_public_api.py \
               tests/extensions/harness/test_extension.py \
+              tests/extensions/harness/test_plugin_dispatch.py \
               tests/cli/test_generated_agent_harness_sidecar.py \
               tests/cli/test_generated_agent_sidecar_runtime.py \
               tests/cli/test_managed_sidecar_source.py \
@@ -189,6 +190,7 @@ jobs:
           (
             python -m pytest -q \
               tests/extensions/harness/sidecar_runtime/test_streaming_relays.py \
+              tests/extensions/harness/sidecar_runtime/test_sdk_relay.py \
               tests/extensions/harness/sidecar_runtime/test_failover_proxy.py \
               tests/extensions/harness/sidecar_runtime/test_mcp_upstream_proxy.py \
               tests/extensions/harness/sidecar_runtime/test_mcp_loopback_proxy.py
