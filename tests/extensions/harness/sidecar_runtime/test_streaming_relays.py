@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import http.client
+import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -171,6 +172,8 @@ def test_first_event_arrives_before_upstream_finishes(kind, framing, status):
                 assert first == FIRST
                 assert not done.is_set()
                 assert response.status == status
+                assert len(response.headers.get_all("Server", [])) == 1
+                assert len(response.headers.get_all("Date", [])) == 1
                 assert response.headers["Content-Type"].startswith("text/event-stream")
                 if kind == "mcp-loopback":
                     assert response.headers["Mcp-Session-Id"] == "synthetic-session"
@@ -183,6 +186,30 @@ def test_first_event_arrives_before_upstream_finishes(kind, framing, status):
             finally:
                 release.set()
                 conn.close()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("status", (200, 429))
+def test_strict_async_client_accepts_forwarded_response_headers(kind, status):
+    """Exercise the strict HTTP parser used by the installed model client."""
+    import aiohttp
+
+    with _upstream("chunked", status=status) as (url, _, release, _, requests):
+        with _relay(kind, url) as (relay, headers):
+
+            async def receive():
+                timeout = aiohttp.ClientTimeout(total=5)
+                async with aiohttp.ClientSession(timeout=timeout) as client:
+                    async with client.post(relay.url, data=BODY, headers=headers) as r:
+                        assert r.status == status
+                        assert len(r.headers.getall("Server", [])) == 1
+                        assert len(r.headers.getall("Date", [])) == 1
+                        assert await r.content.readexactly(len(FIRST)) == FIRST
+                        release.set()
+                        assert await r.read() == TAIL
+
+            asyncio.run(receive())
+            assert len(requests) == 1
 
 
 @pytest.mark.parametrize("kind", KINDS)

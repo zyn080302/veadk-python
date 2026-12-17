@@ -195,7 +195,8 @@ class SidecarMcpHttpRelay:
                             response_session_id,
                             response_session_header,
                         )
-                    self.send_response(response.getcode())
+                    # Upstream headers already include Server and Date.
+                    self.send_response_only(response.getcode())
                     for name, value in response.headers.items():
                         lowered = str(name).lower()
                         if lowered not in (

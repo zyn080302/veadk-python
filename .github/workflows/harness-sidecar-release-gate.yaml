@@ -111,7 +111,11 @@ jobs:
             python -m pytest -q \
               tests/extensions/harness/test_studio_sidecar.py \
               tests/extensions/harness/test_sidecar_public_api.py \
+              tests/extensions/harness/sidecar_runtime/test_mcp_result_threshold.py \
               tests/extensions/harness/test_extension.py \
+              tests/extensions/harness/test_response_verification_history.py \
+              tests/extensions/harness/test_runner_plugins.py \
+              tests/extensions/harness/test_result_verifier.py \
               tests/cli/test_generated_agent_harness_sidecar.py \
               tests/cli/test_generated_agent_sidecar_runtime.py \
               tests/cli/test_managed_sidecar_source.py \

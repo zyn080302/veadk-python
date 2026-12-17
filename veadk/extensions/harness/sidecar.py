@@ -593,7 +593,13 @@ class ManagedHarnessSidecar:
         return getattr(self.plan, "plan_hash", None)
 
     def start(self) -> Any | None:
-        if not self.enabled or self.binding is not None or self._attempted:
+        if not self.enabled or self.binding is not None:
+            return self.binding
+        from .sidecar_runtime.sidecar import HarnessSidecarConfigurationError
+
+        if isinstance(self.error, HarnessSidecarConfigurationError):
+            raise self.error
+        if self._attempted:
             return self.binding
         self._attempted = True
         try:
@@ -606,7 +612,9 @@ class ManagedHarnessSidecar:
             )
         except Exception as error:
             self.error = error
-            if not self.fail_open:
+            if not self.fail_open or isinstance(
+                error, HarnessSidecarConfigurationError
+            ):
                 raise
             logger.warning("Harness Sidecar startup failed open: %s", error)
         return self.binding

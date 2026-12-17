@@ -170,7 +170,8 @@ class ManagedMcpUpstreamRelay:
                     if not isinstance(status, int):
                         self._send_unavailable()
                         return
-                    self.send_response(status)
+                    # Upstream headers already include Server and Date.
+                    self.send_response_only(status)
                     for name, value in response.headers.items():
                         if name.lower() not in _HOP_BY_HOP_HEADERS:
                             self.send_header(name, value)

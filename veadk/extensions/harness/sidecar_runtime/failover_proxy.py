@@ -149,7 +149,8 @@ class StableHttpRelay:
                     return
 
                 with response:
-                    self.send_response(response.getcode())
+                    # Upstream headers already include Server and Date.
+                    self.send_response_only(response.getcode())
                     for name, value in response.headers.items():
                         if name.lower() not in _HOP_BY_HOP_HEADERS:
                             self.send_header(name, value)

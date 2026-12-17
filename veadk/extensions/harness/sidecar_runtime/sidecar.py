@@ -68,6 +68,10 @@ class HarnessSidecarError(RuntimeError):
     pass
 
 
+class HarnessSidecarConfigurationError(HarnessSidecarError):
+    """An explicit setting was not acknowledged; never silently bypass it."""
+
+
 class HarnessSidecarRuntimeUnavailable(HarnessSidecarError):
     pass
 
@@ -358,6 +362,21 @@ def start_harness_sidecar(
         discovery = json.loads(line)
         if not isinstance(discovery, dict):
             raise HarnessSidecarError("runtime discovery must be a JSON object")
+        requested_limit = resolved.mcp_gateway.max_context_result_bytes
+        if resolved.mcp_gateway.enabled and requested_limit is not None:
+            mcp_info = discovery.get("mcp_gateway")
+            mcp_info = mcp_info if isinstance(mcp_info, Mapping) else {}
+            effective_limit = mcp_info.get("effective_max_context_result_bytes")
+            if (
+                not mcp_info.get("running")
+                or type(effective_limit) is not int
+                or effective_limit != requested_limit
+            ):
+                raise HarnessSidecarConfigurationError(
+                    "Sidecar did not confirm mcp_gateway.max_context_result_bytes. "
+                    "Use a Sidecar version supporting this setting, or omit it "
+                    "to retain the legacy default policy."
+                )
         spec = SidecarBindingSpec.from_discovery(discovery)
         if spec.status == "error" or (
             spec.status == "degraded" and not resolved.fail_open

@@ -65,6 +65,10 @@ class MCPGatewayConfig(SidecarConfigModel):
     presets: list[str] = Field(default_factory=list)
     fail_open: bool = True
     policy: dict[str, Any] = Field(default_factory=dict)
+    # Omitted on the wire for old Sidecars; None retains their legacy policy.
+    max_context_result_bytes: int | None = Field(
+        default=None, strict=True, ge=1024, le=16_777_216
+    )
 
 
 class HarnessSidecarConfig(SidecarConfigModel):
@@ -205,6 +209,10 @@ class HarnessSidecarConfig(SidecarConfigModel):
             ),
             "fail_open": _env_bool(values.get("HARNESS_MCP_FAIL_OPEN"), True),
         }
+        if "HARNESS_MCP_MAX_CONTEXT_RESULT_BYTES" in values:
+            mcp_gateway["max_context_result_bytes"] = int(
+                values["HARNESS_MCP_MAX_CONTEXT_RESULT_BYTES"]
+            )
         if "HARNESS_MCP_READONLY_SEGMENTS" in values:
             mcp_gateway["readonly_segments"] = _csv(
                 values.get("HARNESS_MCP_READONLY_SEGMENTS")
@@ -401,6 +409,10 @@ def sidecar_config_to_env(
         "HARNESS_MCP_READONLY_SEGMENTS": ",".join(config.mcp_gateway.readonly_segments),
         "HARNESS_MCP_PRESETS": ",".join(config.mcp_gateway.presets),
     }
+    if config.mcp_gateway.max_context_result_bytes is not None:
+        env["HARNESS_MCP_MAX_CONTEXT_RESULT_BYTES"] = str(
+            config.mcp_gateway.max_context_result_bytes
+        )
     if config.runtime_version is not None:
         env["HARNESS_SIDECAR_RUNTIME_VERSION"] = config.runtime_version
     return env
