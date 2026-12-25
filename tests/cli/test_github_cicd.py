@@ -314,12 +314,18 @@ def test_github_client_initializes_empty_repository_branch() -> None:
 
 def test_list_github_delivery_versions_returns_recorded_versions(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from veadk.cli import github_cicd
     from veadk.cli.github_cicd import (
         initialize_github_delivery_main,
         list_github_delivery_versions,
     )
 
+    def reject_live_client(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("Recorded-version tests must inject an offline client")
+
+    monkeypatch.setattr(github_cicd, "GitHubClient", reject_live_client)
     state_path = tmp_path / "state.json"
     initialize_github_delivery_main(
         project=PROJECT,
@@ -336,6 +342,10 @@ def test_list_github_delivery_versions_returns_recorded_versions(
 
     result = list_github_delivery_versions(
         runtime_id="rt-created",
+        github_client=SimpleNamespace(
+            list_branch_commits=lambda *args, **kwargs: [],
+            list_workflow_runs=lambda *args, **kwargs: [],
+        ),
         state_path=state_path,
     )
 

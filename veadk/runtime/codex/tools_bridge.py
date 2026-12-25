@@ -234,9 +234,86 @@ def sync_bundle_to_tools_dict(
         )
 
 
+async def _resume_before_query_deadline(
+    ctx: "InvocationContext",
+    calls: list[types.FunctionCall],
+    execute: Callable[[], Awaitable[Event | None]],
+    *,
+    query_deadline: float | None,
+    prepare: Callable[[], Awaitable[None]] | None = None,
+) -> Event | None:
+    """Bound actual recovery I/O without timing out an empty recovery step.
+
+    Matched function responses let the normal model turn explain the evidence
+    gap. They are not successful tool results and never authorize a replay.
+    Cancellation and non-deadline auth/tool failures retain their original type.
+    """
+    started = False
+
+    def deadline_response() -> Event | None:
+        if not calls:
+            return None
+        status = "unknown" if started else "not_executed"
+        message = (
+            "Resumed query interrupted; execution result is unknown, not empty. "
+            if started
+            else "Resumed query not executed: investigation window ended. "
+        ) + (
+            "Do not retry. Answer the current question using other authorized "
+            "evidence and identify this specific gap."
+        )
+        return Event(
+            invocation_id=ctx.invocation_id,
+            author=ctx.agent.name,
+            content=types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=call.id,
+                            name=call.name,
+                            response={
+                                "status": "query_deadline_reached",
+                                "execution_status": status,
+                                "error": message,
+                            },
+                        )
+                    )
+                    for call in calls
+                ],
+            ),
+        )
+
+    async def run() -> Event | None:
+        nonlocal started
+        if prepare is not None:
+            await prepare()
+        if (
+            query_deadline is not None
+            and asyncio.get_running_loop().time() >= query_deadline
+        ):
+            return deadline_response()
+        started = bool(calls)
+        return await execute()
+
+    if query_deadline is None:
+        return await run()
+    remaining = query_deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return deadline_response()
+    try:
+        return await asyncio.wait_for(run(), timeout=remaining)
+    except (TimeoutError, asyncio.TimeoutError):
+        if asyncio.get_running_loop().time() < query_deadline:
+            raise
+        return deadline_response()
+
+
 async def resume_confirmed_tools(
     bundle: CodexToolBundle,
     ctx: "InvocationContext",
+    *,
+    query_deadline: float | None = None,
 ) -> list[Event]:
     """Resume tool calls answered through ADK's confirmation protocol.
 
@@ -314,12 +391,17 @@ async def resume_confirmed_tools(
     if not confirmations:
         return []
 
-    response_event = await functions.handle_function_call_list_async(
+    response_event = await _resume_before_query_deadline(
         ctx,
         list(original_calls.values()),
-        bundle.tools,
-        set(confirmations),
-        confirmations,
+        lambda: functions.handle_function_call_list_async(
+            ctx,
+            list(original_calls.values()),
+            bundle.tools,
+            set(confirmations),
+            confirmations,
+        ),
+        query_deadline=query_deadline,
     )
     if response_event is None:
         return []
@@ -335,6 +417,8 @@ async def resume_confirmed_tools(
 async def resume_authenticated_tools(
     bundle: CodexToolBundle,
     ctx: "InvocationContext",
+    *,
+    query_deadline: float | None = None,
 ) -> list[Event]:
     """Store an ADK credential response and resume its original tool call."""
     try:
@@ -374,6 +458,7 @@ async def resume_authenticated_tools(
                 auth_requests[call_id] = AuthToolArguments.model_validate(call.args)
 
     resume_ids: set[str] = set()
+    auth_configs: list[Any] = []
     for call_id, response in auth_responses.items():
         request = auth_requests.get(call_id)
         if request is None:
@@ -381,14 +466,9 @@ async def resume_authenticated_tools(
         auth_config = AuthConfig.model_validate(response)
         if request.auth_config.credential_key is not None:
             auth_config.credential_key = request.auth_config.credential_key
-        await AuthHandler(auth_config).parse_and_store_auth_response(
-            state=ctx.session.state
-        )
+        auth_configs.append(auth_config)
         if not request.function_call_id.startswith("_adk_toolset_auth_"):
             resume_ids.add(request.function_call_id)
-
-    if not resume_ids:
-        return []
 
     # Locate the original event, preserving parallel calls while filtering
     # execution to just the calls that requested this credential.
@@ -400,14 +480,31 @@ async def resume_authenticated_tools(
         ),
         None,
     )
-    if call_event is None:
-        return []
 
-    response_event = await functions.handle_function_calls_async(
+    async def prepare() -> None:
+        for config in auth_configs:
+            await AuthHandler(config).parse_and_store_auth_response(
+                state=ctx.session.state
+            )
+
+    async def execute() -> Event | None:
+        if call_event is None:
+            return None
+        return await functions.handle_function_calls_async(
+            ctx, call_event, bundle.tools, resume_ids
+        )
+
+    calls = (
+        [call for call in call_event.get_function_calls() if str(call.id) in resume_ids]
+        if call_event is not None
+        else []
+    )
+    response_event = await _resume_before_query_deadline(
         ctx,
-        call_event,
-        bundle.tools,
-        resume_ids,
+        calls,
+        execute,
+        query_deadline=query_deadline,
+        prepare=prepare,
     )
     if response_event is None:
         return []

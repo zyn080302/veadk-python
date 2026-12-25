@@ -99,6 +99,10 @@ _SCOPE_TOOLS = "veadk.mcp_bridge.tools"
 _MAX_PROCESS_REQUESTS = 32768
 
 
+class _QueryDeadlineReached(TimeoutError):
+    """An admitted query exhausted its shared investigation deadline."""
+
+
 @dataclass(frozen=True)
 class BridgeInterrupt:
     """A tool call whose result means the Codex turn must stop."""
@@ -125,6 +129,8 @@ class _Turn:
     invocation_id: str
     otel_context: Any
     max_tool_iterations: int | None = None
+    query_deadline: float | None = None
+    model_calls_exhausted: Callable[[], bool] | None = None
     on_error: Callable[[Exception], Awaitable[None]] | None = None
     state: BridgeTurnState = field(default_factory=BridgeTurnState)
     # JSON-RPC request id -> slot, so `notifications/cancelled` can find it.
@@ -327,6 +333,8 @@ class McpBridge:
         invocation_id: str = "",
         otel_context: Any = None,
         max_tool_iterations: int | None = None,
+        query_deadline: float | None = None,
+        model_calls_exhausted: Callable[[], bool] | None = None,
         on_error: Callable[[Exception], Awaitable[None]] | None = None,
         token: str | None = None,
     ) -> str:
@@ -356,6 +364,8 @@ class McpBridge:
             invocation_id=invocation_id,
             otel_context=otel_context,
             max_tool_iterations=max_tool_iterations,
+            query_deadline=query_deadline,
+            model_calls_exhausted=model_calls_exhausted,
             on_error=on_error,
         )
         with self._turns_lock:
@@ -480,9 +490,33 @@ class McpBridge:
                     "Tool call rejected: invocation closed.", is_error=True
                 )
             if (
+                turn.query_deadline is not None
+                and asyncio.get_running_loop().time() >= turn.query_deadline
+            ):
+                return _text_result(
+                    "Query not executed: investigation window ended. Answer the "
+                    "current question from available evidence; do not retry queries.",
+                    is_error=True,
+                )
+            if turn.model_calls_exhausted is not None and turn.model_calls_exhausted():
+                return _text_result(
+                    "Query not executed: model allowance reserved for the answer. "
+                    "Do not retry queries or treat this as an empty result.",
+                    is_error=True,
+                )
+            if (
                 turn.max_tool_iterations is not None
                 and turn.state.calls >= turn.max_tool_iterations
             ):
+                if turn.query_deadline is not None:
+                    # Preserve the enabled finalization policy without granting
+                    # another execution or terminating the native answer turn.
+                    return _text_result(
+                        "Query not executed: tool call budget exhausted. Answer "
+                        "the current question from available evidence and identify "
+                        "this missing query; do not retry or claim empty results.",
+                        is_error=True,
+                    )
                 error = CodexToolIterationLimitError(
                     f"ADK tool call budget exhausted (max_tool_iterations={turn.max_tool_iterations})."
                 )
@@ -504,7 +538,19 @@ class McpBridge:
             # Re-attach the invocation's OTel context: this runs under the
             # server task, whose contextvars were snapshotted at start-up.
             with _otel_scope(turn.otel_context):
-                return await executor(args, call_id)
+                if turn.query_deadline is None:
+                    return await executor(args, call_id)
+                try:
+                    return await asyncio.wait_for(
+                        executor(args, call_id),
+                        timeout=max(
+                            0.0, turn.query_deadline - asyncio.get_running_loop().time()
+                        ),
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as error:
+                    if asyncio.get_running_loop().time() >= turn.query_deadline:
+                        raise _QueryDeadlineReached() from error
+                    raise
 
         def _log(status: str) -> None:
             logger.info(
@@ -533,6 +579,15 @@ class McpBridge:
             # the task already propagated the cancel into the executor.
             task.cancel()
             raise
+        except _QueryDeadlineReached as error:
+            turn.state.errors.append(error)
+            _log("query_deadline")
+            return _text_result(
+                "Query interrupted at investigation deadline; execution result is "
+                "unknown, not an empty result. Do not retry. Answer the current "
+                "question using other available evidence and identify this gap.",
+                is_error=True,
+            )
         except Exception as e:  # noqa: BLE001 - never crash the server
             turn.state.errors.append(e)
             _log("error")

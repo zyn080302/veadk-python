@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import Request
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.agents.run_config import RunConfig
 from google.adk.runners import Runner
@@ -104,6 +105,7 @@ async def _run_turn(
     agent_kwargs: dict | None = None,
     run_config: RunConfig | None = None,
     codex_class: type | None = None,
+    api_base: str = "https://backend.invalid/v1",
 ):
     """Run one Codex invocation offline; return (events, session, backend, error)."""
     from veadk import Agent
@@ -138,7 +140,7 @@ async def _run_turn(
         description="A codex contract agent.",
         instruction="Answer the user.",
         model_name="scripted-model",
-        model_api_base="https://backend.invalid/v1",
+        model_api_base=api_base,
         model_api_key="backend-key",
         runtime="codex",
         **(agent_kwargs or {}),
@@ -1004,32 +1006,53 @@ _DIRECT = {"codex_runtime_config": {"model_transport": "direct"}}
 
 
 async def _run_direct_turn(monkeypatch, **kwargs: Any):
-    """``_run_turn`` on the direct transport: no shim, ADK tools over MCP."""
+    """Drive the actual direct relay, with a scripted HTTP provider and MCP."""
+    import httpx
+    import litellm
+    from fastapi.responses import JSONResponse
     from veadk.runtime.codex.mcp_bridge import shutdown_bridge
+    from veadk.runtime.codex.responses_relay import ResponsesRelay, shutdown_relay
+
+    provider = ResponsesRelay()
+    provider.app.router.routes.clear()
+
+    async def respond(request: Request):
+        body = await request.json()
+        return JSONResponse(await litellm.aresponses(**body))
+
+    provider.app.post("/v1/responses")(respond)
+    await provider.start()
+
+    async def model_call(*, api_base, api_key, **body):
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.post(
+                api_base.rstrip("/") + "/responses",
+                headers={"Authorization": "Bearer " + api_key},
+                json={**body, "stream": False},
+            )
+            response.raise_for_status()
+            return response.json()
 
     agent_kwargs = {**_DIRECT, **(kwargs.pop("agent_kwargs", None) or {})}
     try:
         return await _run_turn(
             monkeypatch,
             agent_kwargs=agent_kwargs,
-            codex_class=fake_codex_sdk.DirectDrivingCodex,
+            codex_class=fake_codex_sdk.DirectDrivingCodex.configured(
+                model_call=model_call
+            ),
+            api_base=provider.url,
             **kwargs,
         )
     finally:
         await shutdown_bridge()
+        await shutdown_relay()
+        await provider.stop()
 
 
 @pytest.mark.asyncio
 async def test_direct_transport_enforces_max_llm_calls(monkeypatch) -> None:
-    """Without the shim nothing charges the budget per model call.
-
-    The shim charged ``max_llm_calls`` before every backend call. On the
-    direct transport Codex calls the model itself, so the runtime charges on
-    each usage update instead and interrupts the turn once the call that
-    crossed the limit has finished. Without that, ``max_llm_calls`` would stop
-    working for every direct-transport agent and a looping model would run
-    until the wall clock stopped it.
-    """
+    """The direct relay charges before each physical provider request."""
     _events, _session, backend, error = await _run_direct_turn(
         monkeypatch,
         plan=(
@@ -1045,11 +1068,8 @@ async def test_direct_transport_enforces_max_llm_calls(monkeypatch) -> None:
     assert isinstance(error, LlmCallsLimitExceededError), (
         f"the budget did not stop the direct turn; the caller saw {error!r}"
     )
-    # Charged after each call, because Codex announces nothing before it sends
-    # a model request: the call that crossed the limit completes, and at most
-    # one more request may already be in flight when the interrupt lands (it
-    # is aborted). Nothing after that -- the final round is never served.
-    assert 2 <= len(backend.calls) <= 3, [call.tool_names for call in backend.calls]
+    # Exhaustion must prevent the second physical request, including retries.
+    assert len(backend.calls) == 1, [call.tool_names for call in backend.calls]
 
 
 _SENSITIVE_RUNS: list[str] = []
@@ -1336,12 +1356,10 @@ async def test_direct_transport_caps_tool_calls_per_turn(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_auto_transport_keeps_the_shim_for_extra_body(
+async def test_auto_transport_forwards_extra_body_over_direct_relay(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Direct Codex cannot forward a request body, so `extra_body` would be
-    dropped silently (e.g. a thinking switch). Under ``auto`` the runtime
-    stays on the shim for such agents."""
+    """The direct relay preserves explicit per-turn provider parameters."""
     import logging
 
     fake_codex_sdk.install_openai_codex_stub()
@@ -1352,11 +1370,14 @@ async def test_auto_transport_keeps_the_shim_for_extra_body(
     runtime_logger.addHandler(caplog.handler)
     runtime_logger.setLevel(logging.INFO)
     try:
-        _events, _session, backend, error = await _run_turn(
+        _events, _session, backend, error = await _run_direct_turn(
             monkeypatch,
             plan=(Round(text="ok", usage=(1, 1)),),
             agent_kwargs={
-                "model_extra_config": {"extra_body": {"thinking": {"type": "off"}}}
+                "codex_runtime_config": {"model_transport": "auto"},
+                "model_extra_config": {
+                    "extra_body": {"thinking": {"type": "disabled"}}
+                },
             },
         )
     finally:
@@ -1364,10 +1385,10 @@ async def test_auto_transport_keeps_the_shim_for_extra_body(
 
     assert error is None, error
     messages = "\n".join(record.getMessage() for record in caplog.records)
-    assert "codex_transport_fallback" in messages
-    assert "transport=shim" in messages
-    # The shim forwarded the body to the backend.
+    assert "codex_transport_fallback" not in messages
     assert backend.calls, "the turn never reached the backend"
+    assert backend.raw_requests[0]["thinking"] == {"type": "disabled"}
+    assert backend.raw_requests[0]["max_output_tokens"] == 4096
 
 
 # ------------------------------------------ direct transport: cross-instance save

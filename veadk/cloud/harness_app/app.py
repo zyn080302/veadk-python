@@ -41,8 +41,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from google.adk.agents import RunConfig
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.run_config import StreamingMode
@@ -62,6 +64,21 @@ from google.adk.plugins import BasePlugin
 from google.adk.sessions import Session
 from google.adk.utils.context_utils import Aclosing
 from typing_extensions import override
+from pydantic import (
+    Field,
+    PrivateAttr,
+    ValidationError,
+    ValidationInfo,
+    model_validator,
+)
+
+from veadk.cloud.harness_app.protocol_adapter import (
+    StudioProtocolAdapter,
+    is_protocol_request,
+    normalize_run_request,
+)
+
+from veadk.cloud.harness_app.studio import StudioHarnessConfig
 
 from veadk import Agent
 from veadk.a2a.registry_client import (
@@ -213,7 +230,28 @@ class HarnessRunAgentRequest(RunAgentRequest):
     cloned per turn so dynamic remote A2A tools stay scoped to that turn.
     """
 
-    harness: HarnessOverrides | None = None
+    harness: HarnessOverrides | None = Field(default=None, repr=False)
+    harness_config: StudioHarnessConfig | None = Field(
+        default=None, repr=False, exclude=True
+    )
+    _studio_protocol: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def adapt_studio_config(cls, value, info: ValidationInfo):
+        value = normalize_run_request(value)
+        if is_protocol_request(value):
+            adapter = (info.context or {}).get("protocol_adapter")
+            if not isinstance(adapter, StudioProtocolAdapter):
+                raise ValueError("Studio protocol is not configured on this server")
+            value = adapter.adapt_request(value)
+        if isinstance(value, dict) and value.get("harness_config") is not None:
+            if value.get("harness") is not None or value.get("harness_merge"):
+                raise ValueError("Use either harness_config or harness, without merge")
+            studio = StudioHarnessConfig.model_validate(value["harness_config"])
+            value = dict(value, harness=studio.overrides(), harness_config=studio)
+        return value
+
     harness_merge: bool = False
     harness_enhance: HarnessEnhanceOverrides | None = None
 
@@ -226,7 +264,9 @@ class HarnessApp:
         harness_name: str = "default",
         max_llm_calls: int | None = None,
         enable_studio_tools: bool = False,
+        protocol_adapter: StudioProtocolAdapter | None = None,
     ):
+        self.protocol_adapter = protocol_adapter
         self.agent = agent
         self.short_term_memory = short_term_memory
         self.harness_name = harness_name
@@ -271,6 +311,28 @@ class HarnessApp:
         # Base app = ADK api routes; then add /harness/invoke; mount A2A last so
         # it catches the well-known / RPC paths the ADK routes don't claim.
         self.app = self._server.get_fast_api_app(lifespan=lifespan)
+
+        @self.app.exception_handler(RequestValidationError)
+        async def safe_studio_validation(
+            request: Request, error: RequestValidationError
+        ):
+            if request.url.path in {"/run", "/run_sse"}:
+                # Pydantic input/context may contain resolved request credentials.
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "detail": [
+                            {
+                                "loc": item["loc"],
+                                "type": item["type"],
+                                "msg": "Invalid run configuration",
+                            }
+                            for item in error.errors()
+                        ]
+                    },
+                )
+            return await request_validation_exception_handler(request, error)
+
         from veadk.tracing.telemetry.timing import install_request_timing
 
         install_request_timing(self.app)
@@ -555,8 +617,8 @@ class HarnessApp:
         ADK's default ``/run_sse`` always runs the served (base) agent. We wrap it:
         when the request carries a ``harness`` override or the base agent has an
         A2A registry, stream a *spawned* agent (base cloned + override and/or
-        dynamic remote A2A tools applied); otherwise delegate to ADK's original
-        handler unchanged.
+        dynamic remote A2A tools applied). An app-level call budget also needs
+        this route's RunConfig. Otherwise delegate to ADK's original handler.
         """
         # Capture ADK's default /run_sse handler to delegate to when there is no
         # override (keeps the base path bit-for-bit ADK behavior).
@@ -568,10 +630,31 @@ class HarnessApp:
                 adk_run_sse = getattr(r, "endpoint", None)
                 break
 
+        async def parse_request(http_request: Request):
+            try:
+                body = await http_request.json()
+                req = HarnessRunAgentRequest.model_validate(
+                    body, context={"protocol_adapter": self.protocol_adapter}
+                )
+                req._studio_protocol = is_protocol_request(normalize_run_request(body))
+                if req._studio_protocol and req.harness_config is not None:
+                    req.harness_config._reject_skill_scripts = True
+                return req
+            except ValidationError as error:
+                raise RequestValidationError(error.errors()) from None
+            except (ValueError, TypeError):
+                raise HTTPException(
+                    status_code=422, detail="Invalid run configuration"
+                ) from None
+
         @self.app.post("/run_sse")
-        async def run_sse(req: HarnessRunAgentRequest, http_request: Request):
+        async def run_sse(
+            http_request: Request, req: HarnessRunAgentRequest = Depends(parse_request)
+        ):
             app_name = req.app_name or self.harness_name
             req.app_name = app_name
+            if req.harness_config is not None:
+                await self._validate_studio_tool_result(req)
             if req.harness is not None:
                 req.harness = self._effective_harness_config(
                     req.harness,
@@ -583,11 +666,12 @@ class HarnessApp:
             self._reset_plugin_diagnostics(harness_plugins)
             if (
                 req.harness is None
+                and self.max_llm_calls is None
                 and not harness_plugins
                 and not has_a2a_registry_config(self.agent)
                 and adk_run_sse is not None
             ):
-                # No override -> exactly ADK's default /run_sse.
+                # No app budget or override -> exactly ADK's default /run_sse.
                 return await adk_run_sse(req)
             tip_token = registry_tip_token_from_headers(http_request.headers)
             auth_header = registry_authorization_from_headers(http_request.headers)
@@ -601,9 +685,74 @@ class HarnessApp:
                 media_type="text/event-stream",
             )
 
+        @self.app.post("/run")
+        async def run(
+            http_request: Request, req: HarnessRunAgentRequest = Depends(parse_request)
+        ):
+            # Collect the same controlled chain; streaming remains incremental.
+            response = await run_sse(http_request, req)
+            events = []
+            async with Aclosing(response.body_iterator) as stream:
+                async for frame in stream:
+                    text = frame.decode() if isinstance(frame, bytes) else frame
+                    for item in text.split("\n\n"):
+                        if item.startswith("data: "):
+                            events.append(json.loads(item[6:]))
+            return JSONResponse(events)
+
         # Move ours to the front so it wins (Starlette matches the first route),
         # without deleting the default we delegate to.
         self._promote_route(run_sse)
+        self._promote_route(run)
+
+    async def _validate_studio_tool_result(self, req: HarnessRunAgentRequest):
+        """Reject unrelated or replayed reverse-tool receipts before mutation."""
+        parts = req.new_message.parts if req.new_message else []
+        responses = [
+            part.function_response for part in parts or [] if part.function_response
+        ]
+        if not responses:
+            return
+        invalid = HTTPException(
+            status_code=409, detail="No matching pending Studio tool call"
+        )
+        if not req.invocation_id or len(responses) != len(parts):
+            raise invalid
+        session = await self.runner.session_service.get_session(
+            app_name=req.app_name, user_id=req.user_id, session_id=req.session_id
+        )
+        if session is None:
+            raise invalid
+        pending = {}
+        latest_invocation = None
+        for event in session.events:
+            if event.partial:
+                continue
+            if event.author == "user" and event.content:
+                latest_invocation = event.invocation_id
+            if event.invocation_id != req.invocation_id:
+                continue
+            for part in (event.content.parts if event.content else None) or []:
+                call = part.function_call
+                if (
+                    event.author == self.agent.name
+                    and call
+                    and call.id in (event.long_running_tool_ids or [])
+                ):
+                    pending[call.id] = call.name
+                if part.function_response:
+                    pending.pop(part.function_response.id, None)
+        if latest_invocation != req.invocation_id:
+            raise invalid
+        seen = set()
+        for response in responses:
+            if (
+                not response.id
+                or response.id in seen
+                or pending.get(response.id) != response.name
+            ):
+                raise invalid
+            seen.add(response.id)
 
     async def _run_sse_events(
         self,
@@ -633,13 +782,18 @@ class HarnessApp:
         prompt = _content_text(req.new_message)
         try:
             if req.harness is not None:
-                logger.info(f"run_sse once-time override: {req.harness}")
+                logger.info("run_sse applying once-time configuration")
                 # Skills may download into a temp dir read from disk during the
                 # run, so keep it alive for the whole stream.
                 work_dir_ctx = tempfile.TemporaryDirectory(prefix="harness_run_sse_")
                 try:
+                    base_agent = (
+                        req.harness_config.configure_agent(self.agent)
+                        if req.harness_config is not None
+                        else self.agent
+                    )
                     agent = spawn_harness_run_agent(
-                        self.agent,
+                        base_agent,
                         prompt,
                         req.harness,
                         download_dir=Path(work_dir_ctx.name),
@@ -647,6 +801,16 @@ class HarnessApp:
                         registry_tip_token=tip_token,
                         registry_authorization=auth_header,
                     )
+                    if req.harness_config is not None:
+                        from veadk.cloud.harness_app.studio_resources import (
+                            prepare_remote_skills,
+                        )
+
+                        await prepare_remote_skills(
+                            agent,
+                            req.harness_config.agent_config.resource_capabilities,
+                            reject_scripts=req.harness_config._reject_skill_scripts,
+                        )
                 except (SkillLoadError, ToolLoadError) as e:
                     logger.error(f"Once-time override failed to load: {e}")
                     yield f"data: {json.dumps({'error': str(e)})}\n\n"

@@ -149,6 +149,16 @@ class CodexTurnTimeout(TimeoutError):
         return self.status is not None
 
 
+class CodexTurnFailed(RuntimeError):
+    """A failed or missing native terminal result, with no raw provider text."""
+
+    def __init__(self, status: str, error_code: str, http_status_code: int | None):
+        self.status = status
+        self.error_code = error_code
+        self.http_status_code = http_status_code
+        super().__init__(f"Codex turn did not complete successfully ({status})")
+
+
 class CodexInterruptTimeout(TimeoutError):
     """An interrupt could not be confirmed (no ``turn/completed``) in time.
 

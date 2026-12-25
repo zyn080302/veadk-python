@@ -527,9 +527,14 @@ class CodexDirectAdapter(CodexAdapter):
         super().teardown()
 
     def leaks(self) -> list[str]:
-        from veadk.runtime.codex import mcp_bridge
+        from veadk.runtime.codex import mcp_bridge, responses_relay
 
         problems = super().leaks()
+        for relay in list(responses_relay._RELAYS.values()):
+            if relay._turns:
+                problems.append(
+                    f"Responses relay still holds {len(relay._turns)} registered turns"
+                )
         for bridge in list(mcp_bridge._BRIDGES.values()):
             if bridge._turns:
                 problems.append(
@@ -545,6 +550,12 @@ class CodexDirectAdapter(CodexAdapter):
         # meant to outlive any one turn.
         # Only the server loop and the MCP session manager: a per-call task the
         # bridge spawns for a tool must still count as a leak.
+        from veadk.runtime.codex import responses_relay
+
+        # Only the exact shared server task is allowed to outlive a turn;
+        # request handlers and retained invocation tokens remain leaks.
+        if any(task is relay._task for relay in responses_relay._RELAYS.values()):
+            return True
         code = getattr(task.get_coro(), "cr_code", None)
         return (
             code is not None

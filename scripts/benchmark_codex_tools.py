@@ -99,6 +99,14 @@ class _Model:
                         "developer_messages": sum(
                             i.get("role") == "developer" for i in messages
                         ),
+                        "business_instruction_copies": sum(
+                            p.get("text", "").count(
+                                "Synthetic tool workload. Answer briefly."
+                            )
+                            for i in messages
+                            if i.get("role") == "developer"
+                            for p in i.get("content", [])
+                        ),
                         "reset_warnings": sum(
                             "your working directory was reset" in p.get("text", "")
                             for i in messages
@@ -338,6 +346,9 @@ async def run_case(
                     "reuse_outcome": outcomes[start_outcomes:][-1],
                     "request_bytes": requests[0]["request_bytes"],
                     "developer_messages": requests[0]["developer_messages"],
+                    "business_instruction_copies": requests[0][
+                        "business_instruction_copies"
+                    ],
                     "reset_warnings": requests[0]["reset_warnings"],
                     "correct": sorted(reads[start_reads:]) == expected_reads
                     and text[-1:] == [f"ok-{index}"]

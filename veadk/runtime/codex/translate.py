@@ -649,7 +649,15 @@ def item_to_events(item: Any, author: str, invocation_id: str) -> list[Event]:
 
     text = data.get("text")
     if itype == "agentMessage" and text:
-        return [_event(author, invocation_id, "model", types.Part(text=str(text)))]
+        event = _event(author, invocation_id, "model", types.Part(text=str(text)))
+        phase = _scalar(data.get("phase"))
+        event.custom_metadata = {"phase": phase}
+        # Native progress is visible while the turn runs, but must not become
+        # output_key, an A2A answer, or the next turn's completed response.
+        # A missing phase remains compatible with older/native legacy items.
+        if phase not in (None, "final_answer"):
+            event.partial = True
+        return [event]
 
     if itype != "userMessage" and text:
         # Narration, not an answer. ``plan`` items carry ``text`` too, and
@@ -689,6 +697,8 @@ def is_codex_final_text_event(event: Event) -> bool:
         return False
     if metadata.get("item_type") != "agentMessage":
         return False
+    if event.partial or metadata.get("phase") not in (None, "final_answer"):
+        return False
     content = event.content
     if content is None:
         return False
@@ -699,6 +709,20 @@ def is_codex_final_text_event(event: Event) -> bool:
 
 
 _ERROR_CODE_FALLBACK = "codex_error"
+
+
+def _error_http_status(error: Any) -> int | None:
+    """Keep the machine-readable status for authentication-aware recovery."""
+    if not isinstance(error, dict):
+        return None
+    info = error.get("codex_error_info") or error.get("codexErrorInfo")
+    if isinstance(info, dict):
+        for details in info.values():
+            if isinstance(details, dict):
+                status = details.get("http_status_code", details.get("httpStatusCode"))
+                if type(status) is int and 100 <= status <= 599:
+                    return status
+    return None
 
 
 def _camel(value: str) -> str:
@@ -797,6 +821,7 @@ def _on_item_completed(
         # (``plan_item``); everything else is a plain completed item.
         existing = event.custom_metadata or {}
         event.custom_metadata = {
+            **existing,
             "codex_event_type": existing.get("codex_event_type") or "item_completed",
             "item_id": item_id,
             "item_type": item.get("type"),
@@ -1013,6 +1038,7 @@ def _on_error(
             custom_metadata={
                 "codex_event_type": "error",
                 "will_retry": will_retry,
+                "http_status_code": _error_http_status(error),
             },
         )
     ]
@@ -1041,6 +1067,7 @@ def _on_turn_completed(
                 "codex_event_type": "turn_complete",
                 "turn_id": turn.get("id"),
                 "status": _scalar(turn.get("status")) or "completed",
+                "http_status_code": _error_http_status(error),
             },
         )
     ]

@@ -103,14 +103,14 @@ to pre-enumerate every step as a tool.** On every other axis it costs more than
 **Bad fits**
 
 - **A fixed tool call and a formatted answer.** That is the ADK runtime's home ground: faster, cheaper, and subject to none of the limits below.
-- **An agent that needs `output_schema`, `planner`, `code_executor` or `generate_content_config`.** Under a non-adk runtime these **raise** — they do not degrade. See the [support matrix](#support-matrix) for the full list.
-- **Latency-sensitive paths.** Every invocation builds a fresh `CODEX_HOME`, spawns a Codex subprocess and opens an ephemeral thread; that fixed cost is paid per turn.
+- **An agent that needs `output_schema`, `planner` or `code_executor`.** These raise under non-adk runtimes. Codex supports a bounded set of sampling and output-cap options; see the [support matrix](#support-matrix).
+- **Latency-sensitive paths.** Cold starts create an isolated `CODEX_HOME` and Codex subprocess. The `direct`/`resume` path can reuse the thread and process when identity and configuration checks permit it.
 - **`run_live`.** Non-adk runtimes have no live/bidi implementation — see [below](#run_live-is-unsupported).
 
 **The costs, stated honestly**
 
-- **One Codex subprocess per invocation.** The runtime rebuilds `CODEX_HOME` and enters `AsyncCodex(...)` every turn, with an `ephemeral=True` thread.
-- **The whole ADK history is re-serialized into the prompt every turn.** Prior turns are rendered as a `<conversation_history>` JSON block in front of the current message — there is no incremental continuation — so prompt tokens grow with conversation length. It is also why `include_contents="none"` raises instead of being ignored.
+- **Native process overhead.** The `shim` and `ephemeral` modes create a thread per turn; the default `direct`/`resume` path retains the thread and may reuse the process under the pool conditions below.
+- **History still consumes model context.** The `direct`/`resume` path restores native thread history; new threads and ephemeral turns use the supported transcript replay path. Changed instructions do not continue the old policy in the previous thread. `include_contents="none"` remains unsupported.
 - **ADK tool results travel through the model's context.** See [The workspace is the data plane](#the-workspace-is-the-data-plane) — the easiest way to ruin a turn with this runtime.
 
 The one-line version: **if you can express the task as a fixed sequence of tool
@@ -177,7 +177,7 @@ Commands Codex runs never see credential-like environment variables. The generat
 
 Without this policy, running `env` inside the sandbox printed the model API key and the turn tokens (verified on Codex CLI 0.159). Any other credential a command needs belongs behind an ADK tool rather than in the sandbox environment.
 
-Model request headers stay out of the sandbox as well. On the `direct` transport, a header in `model_extra_config.extra_headers` whose name is `Authorization`, `Proxy-Authorization` or `Cookie`, or contains `key`/`token`/`secret`/`password`/`signature` (case-insensitive), is **never written to Codex's config file**: its value reaches Codex through environment variables via Codex's `env_http_headers`, which the sandboxed shell cannot see. Other headers are sent as static headers.
+Model credentials and `model_extra_config.extra_headers` are used only by the in-process direct relay, outside Codex configuration and model context. The subprocess receives only a scoped loopback capability. The relay sets provider authorization and removes caller-supplied `Authorization`, `X-Session-Id`, `Host` and `Content-Length`.
 
 #### The security baseline
 
@@ -301,7 +301,7 @@ Either way, a path that came from the *model* is untrusted input: resolve it aga
 | `reasoning_effort` | `"medium"` | Reasoning budget: `minimal`/`low`/`medium`/`high`/`xhigh`. Higher is slower and uses more tokens. |
 | `personality` | `"pragmatic"` | Codex's own reply style: `none`/`friendly`/`pragmatic`. |
 | `mcp_process_reuse` | `True` | Same-instance reuse for stable ADK/MCP tools on `direct` + `resume`, with fresh per-invocation executors and SDK thread/turn identity validation. Set `False` to disable MCP process reuse. |
-| `model_transport` | `"auto"` | How Codex reaches the model. `direct`: Codex calls a Responses-capable backend itself and uses the agent's tools through a local MCP server the runtime runs for the turn, so Codex drives the tool loop. `shim`: an in-process Responses→Chat shim sits in between and executes the tools, for chat-only backends. `auto` picks `direct` for Volcengine Ark (`*.volces.com`), BytePlus (`*.bytepluses.com`) and `api.openai.com`, `shim` otherwise; an agent whose `model_extra_config` has a non-empty `extra_body` stays on `shim` under `auto`, because `direct` cannot forward a request body. With an explicit `direct`, `extra_body` is not forwarded and a warning is logged. |
+| `model_transport` | `"auto"` | `direct` retains Codex's native Responses tool loop through a bounded local relay, with a local MCP bridge for ADK/MCP tools. It supports `extra_headers`, `extra_body` and current sampling options, but rejects overrides of control fields such as model, input and tools. `shim` translates Responses to Chat and executes tools for chat-only backends. `auto` selects `direct` for Volcengine Ark (`*.volces.com`), BytePlus (`*.bytepluses.com`) and `api.openai.com`, and `shim` otherwise. |
 | `turn_timeout_seconds` | `1800.0` | Upper bound for one Codex turn, in seconds; past it the turn is interrupted and a `TimeoutError` is raised. `None` means no bound. On the `direct` transport with `thread_mode="resume"`, invocations of one session queue on a per-session lock, so an unbounded turn would also block every later invocation of that session; the default is therefore 30 minutes. In the other modes invocations of one session may run concurrently. |
 | `auto_compact_token_limit` | `None` | Token count at which Codex compacts the history itself (Codex's `model_auto_compact_token_limit`). `direct` transport only; `None` keeps Codex's default. |
 | `thread_mode` | `"resume"` | `resume`: each session is bound to one Codex thread whose rollout is saved with the session (in the same database when short-term memory is database-backed) and resumed on the next turn on any instance, so Codex keeps its own full history instead of being handed a replayed transcript. A changed agent instruction starts a new thread seeded from the transcript. `ephemeral`: a fresh thread every invocation. Applies to the `direct` transport only; the `shim` is always `ephemeral`. |
@@ -314,6 +314,146 @@ Either way, a path that came from the *model* is untrusted input: resolve it aga
 It now bounds the **whole Codex turn**, not a single backend request. Codex issues a fresh backend request after every native tool round, so the old per-request counter actually allowed *rounds × budget* tool executions. The default was raised at the same time so that turns which reach for an ADK tool only after several native tool rounds are not cut short. If you were relying on `8` as a cost backstop, re-evaluate — `RunConfig(max_llm_calls=...)` (below) is now the better ceiling.
 </Callout>
 
+
+### Codex configuration through Studio Harness App
+
+`HarnessApp` accepts `harness_config.agent_config`, `studio_tools` and `run_config`
+in Studio `/run_sse` requests. This adapter supports a single Codex Agent: each
+turn clones the run agent and applies the current model connection, model name,
+business instructions, MCP catalog, sampling parameters and thinking option.
+An empty MCP catalog removes the previous turn's tools without mutating the
+shared base Agent. Connection credentials stay out of public configuration and
+session history.
+
+`model_extra_config.max_output_tokens` (or mutually exclusive `max_tokens`) sets
+the output cap, defaulting to 4096. A local relay applies current options and
+charges the call quota before each direct model request. Each operation is
+bounded by 60 seconds and the original turn's remaining time, without resetting
+that deadline. SSE remains incremental and Codex owns the native tool loop.
+
+Studio `model_token_limits` accepts strict positive integers for `max_input_tokens`
+and `max_output_tokens`. Output uses the minimum of the current request, declared
+model limit and the 4096 default cap. The input value only tightens Codex's
+automatic compaction threshold; it is not a hard input token limit. Configuration
+is scoped to the current turn and never enlarges an existing threshold or resets
+the deadline.
+
+Workflow, fallbacks,
+hooks and enabled optimizations are currently rejected at the request boundary.
+Single-agent validation does not establish full Studio compatibility.
+`harness_config` cannot be mixed with legacy `harness`/merge options; existing
+callers retain that interface. AI OPS applications should explicitly set
+`CodexRuntimeConfig(native_tools_enabled=False)` to expose only their currently
+authorized ADK/MCP tools. Catalog restrictions do not replace tool authorization.
+
+The V11 successor supports read-only snapshots in `run_config.skills` (or matching
+`studio_context.skills`) and resolved Skills/knowledge bases in
+`agent_config.resource_capabilities`. Skills expose listing and reading tools,
+never script execution. Resources are rebound each turn; removal revokes old
+executors. Knowledge search targets only the selected collection and distinguishes
+matches, an empty result, and failure. Remote Skill preparation is bounded by 60
+seconds; knowledge queries by 30 seconds and the existing tool deadline. Neither
+resets investigation or delivery budgets.
+
+The AI OPS entry composes the separate Core through public `AIOpsExtension` and
+`CodexRuntimeConfig.provider_factory`. Fixed Core is injected only at model send
+boundaries. The current Studio instruction is additive, without replacing Core or
+accumulating earlier business instructions. Ordinary Agents do not load Core.
+The entry rejects Workflow; task planning defaults to disabled. Saved diagnostic child Agents
+remain enabled. `AIOPS_ENABLE_TASK_PLANNING` and `AIOPS_ENABLE_SUB_AGENTS` accept
+only `true`/`false`. Trusted sources and capability switches govern declaration
+and execution; a tool name cannot grant authority. DSML tool-protocol fragments
+in visible text are rejected. Compaction must complete with visible summary text
+and no action calls.
+
+This entry includes master's `incident-report` operations report, retaining its
+one-sentence conclusion, current assessment, evidence/analysis, recommendations,
+and data limitations.
+Investigation, review/correction and error closeout share these requirements.
+Complete formatting does not prove evidence sufficiency or diagnostic accuracy;
+real-model quality requires separate evaluation. Install this successor as the
+pair `veadk-python==1.1.31+aiops.20261224.1` and
+`agentkit-aiops-agent==0.1.51+v11.20261224.1`, retaining Codex `0.172.0`.
+The original `.11` artifact lacks this public extension and remains unchanged.
+
+Studio may supply up to 64 uniquely named `studio_tools` declarations per turn.
+After a model tool call, the Runtime emits a pending event with
+`longRunningToolIds`; `None` is neither a result nor a reason to draft an answer.
+The Studio BFF executes authorized tools, including saved diagnostic child
+Agents, and returns `functionResponse` with the same
+`app_name/user_id/session_id/invocation_id`, call ID and name. Unmatched or
+replayed receipts return 409 without model work or history mutation. Removing
+a declaration revokes its permission on the next turn; successful transport
+does not establish child-task success.
+
+The BFF may supply paired `run_config.deadline_unix_ms` (positive integer) and
+`finalization_reserve_seconds` (finite positive number). This absolute deadline
+only tightens the Runtime bound and must be preserved across tool continuations.
+AI OPS uses the smaller of its 300-second reserve and the supplied reserve.
+After investigation ends, only evidence-based drafting and review may proceed,
+ending by the original deadline plus 120 seconds without resetting on resume.
+Omitted fields retain the 1800/300/120-second policy; cancellation and
+authorization failure do not trigger recovery.
+`test_codex_studio_tools_smoke.py` covers the real CLI, HTTP receipts, rejected
+associations and replays, history restoration and expired-deadline delivery.
+Its synthetic Provider does not replace actual Studio page acceptance.
+
+The runnable entry is `examples/codex_ops_assistant/harness_app.py`. Set
+`MODEL_AGENT_NAME`, `MODEL_AGENT_API_BASE`, `MODEL_AGENT_API_KEY` and optionally
+`AIOPS_STATE_DIR`, then run from the repository root:
+
+```bash
+uv run --extra codex uvicorn examples.codex_ops_assistant.harness_app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+This entry exposes only the configured ADK/MCP tools. Local SQLite preserves
+sessions but does not guarantee shared multi-instance storage. Each turn allows
+32 investigation model calls and 32 tool calls, with 30 seconds per tool and
+1800 seconds for the native turn, including a 300-second finalization reserve.
+The separate delivery callback window allows up to 120 additional seconds:
+a normal answer receives one review/correction; a recoverable failure or deadline
+uses valid current-turn sources to draft, then review/correct once. Delivery has
+no tools and adds at most two model requests: drafting is capped at 40 seconds,
+review at 80 seconds, and each request at 4096
+output tokens (or the current model's lower cap), sharing a 90-second model
+window. It neither retries nor restarts investigation. The total is therefore at
+most 34 model requests per invocation; investigation and delivery are counted
+separately. Failed drafting/review falls back to attributed information and
+evidence gaps; this is not proof of completed investigation or semantic quality.
+Cancellation and authentication/authorization denial do not start recovery.
+
+The final event's `actions.stateDelta["aiops:last_delivery"]` and the matching
+session state retain the invocation ID, whether review started, delivery call
+count, outcome and exception categories for history audits. The receipt contains
+no draft, answer, evidence or credentials. `accepted` / `corrected` describe the
+review's execution result, not verified semantic quality. Missing receipts in
+older sessions remain unknown rather than implying a successful review.
+
+This example uses `thread_mode="ephemeral"` to reconstruct each native turn from
+ADK's persisted, reviewed history. Pre-review drafts in a native rollout cannot
+contaminate the next turn; SQLite sessions are preserved. Native failed terminals
+select error callbacks while retaining failed execution status, interrupted turns
+remain cancelled, and EOF without a terminal is not success. The investigation
+and callback bound remains 1800+120 seconds, excluding existing bounded process
+cleanup. A combined hard deadline for Host delivery and persistence is not yet
+verified. Production use still requires
+application authentication, a formal Runtime binding, persistent storage and
+actual page acceptance; local startup does not establish those properties.
+
+Contract and native integration checks are `tests/cloud/test_studio_codex_contract.py`
+and `CODEX_RUN_SMOKE=1 uv run --extra dev pytest tests/runtime/codex/test_codex_studio_harness_smoke.py -p no:xdist -rs`.
+The latter uses a real client and local MCP with synthetic model responses.
+Real-model quality and Studio page first turns, configuration changes and
+continuation after refresh require separate acceptance.
+Run the successor integration gate with installed exact wheels using
+`python -I scripts/check_aiops_v11.py`. Version mismatches, errors, failures and
+skips fail the gate. The Core repository delegates to the same entry with
+`python -I tools/check.py --v11-sdk-root /absolute/path/to/veadk-python`.
+It does not change dependencies or rerun historical SDK qualification suites.
+Delivery-specific checks are `tests/runtime/codex/test_codex_aiops_delivery*.py`
+and `tests/runtime/codex/test_codex_native_failed_delivery.py`. The unit job
+discovers ordinary cases; the existing serial smoke job runs CLI/HTTP cases
+marked `codex_smoke` and rejects skipped tests.
 
 ### Parallel and batch tool workloads
 
@@ -424,9 +564,124 @@ flowchart LR
 | :--- | :--- |
 | Workspace persistence | Workspace files are not persisted across instances or restarts. The thread (conversation) resumes on any instance, but the workspace is an instance-local temporary directory by default; when a resumed turn finds an empty workspace, the model is told that files from earlier turns may be gone and to recreate them if needed. Persisting the workspace is planned. |
 | Concurrency | Within a process, invocations of one session are serialized (`direct` + `resume`). Across instances there is no lease: two instances running the same session concurrently may both execute tools; the later rollout save is rejected, and that turn is handed back to the thread from the session transcript on the next resume. Route one session to one instance at a time if tool side effects must not run twice. |
-| `max_llm_calls` | Best effort on the `direct` transport: the budget is charged after each model call, so one request already in flight may still be sent before the turn is interrupted. Use `model_transport="shim"` for a hard pre-request limit. |
+| `max_llm_calls` | Both transports charge before the actual model request. The direct relay does not retry; native-client retries still require admission and retain the original deadline. Exhaustion admits no further model request. |
 | Rollout size | A thread's rollout is capped (32 MiB by default, `VEADK_CODEX_MAX_ROLLOUT_BYTES`); past it the rollout is not saved and the next turn starts a new thread seeded from the session transcript. With the `local` short-term memory backend, the in-process thread store evicts least-recently-used threads; see [Codex environment variables](#codex-environment-variables) for its caps. |
 | Rolling upgrades | Database thread records live in the `veadk_codex_threads` table, and each record carries a schema version. An older instance that meets a record written by a newer one neither reads nor overwrites it: the turn runs on a new thread and is counted as `outcome=incompatible`. |
+
+### Completed answers and delivery callbacks
+
+The Codex extra pins Python SDK and CLI version `0.172.0`. Native `agentMessage`
+phases are retained: `commentary` is a partial progress event and never contributes
+to the final answer; `final_answer` contributes to the final answer. Messages
+without a phase keep their legacy behavior.
+
+If the native turn reports `completed` and its transport then fails, the runtime
+passes the completed text through the same after-model callbacks once, emits the
+reviewed answer, and still raises the execution error. Consumers must keep the
+answer in session history and record reply delivery separately from task failure.
+Failed, interrupted, cancelled, or uncompleted turns do not release a draft through
+this recovery path. A late error must not replace an already emitted answer with
+an error callback's fallback.
+
+`CodexRuntimeConfig(delivery_timeout_seconds=120.0)` gives after-model and
+on-model-error callbacks one shared, separate finite window, including after the
+investigation deadline. Error recovery after failed review uses only the remaining
+time; it does not restart investigation, reset the window, or repeat review. The
+default investigation limit remains 1800 seconds; both callback stages together
+add at most 120 seconds when they cooperate with cancellation. Previously,
+model-error callback waiting had no finite limit. The hosting application must
+separately bound persistence, sending, and cleanup; this callback limit is not a
+hard whole-request limit. Synchronous blocking callbacks and callbacks that
+suppress cancellation require application-level controls.
+
+An application's existing on-model-error callback may return a partial answer
+under its authorization, evidence, and review contract. The runtime preserves that
+recovery interface without marking a failed investigation successful. Event metadata
+keeps `codex_run_status` as `failed` / `timeout` and records `codex_error_type`;
+`codex_reply_emitted` only indicates emitted text, not its quality. Native execution
+failure remains in the metrics, and cancellation remains cancellation. This is not
+a business fact reviewer and does not automatically release a rejected draft as
+fallback.
+
+### Investigation cutoff and finalization reserve
+
+The controlled AI OPS entry sets `finalization_reserve_seconds=300`, reserving
+the last 300 seconds of the existing 1800-second turn for finalization. Admission,
+queueing and setup share the invocation's original clock, so the query cutoff is
+1500 seconds after invocation start. Previously queries could use all 1800 seconds;
+the total turn and additional 120-second delivery callback window are unchanged.
+The default is `0`, preserving other agents' existing behavior. Enabling it requires
+explicit `direct` transport, `native_tools_enabled=False`, and a finite nonnegative
+reserve smaller than the finite turn timeout.
+
+Actual model requests after the cutoff remove tools and request an answer to the
+current question from valid evidence. MCP execution independently rejects late
+calls and cancels running async tools at the same deadline, without resetting it
+across calls. Unexecuted and interrupted queries remain distinct; interrupted
+results remain unknown, not empty, and are not retried automatically. Authentication
+and confirmation recovery also share the query cutoff. An empty recovery step
+does not consume the query window. Expiry before execution produces a matching
+`not_executed` tool response; interruption during execution records `unknown`.
+The normal native model turn can then answer from the remaining evidence within
+the original turn deadline. Authentication errors and cancellation still propagate;
+no unreviewed draft is released and no tool is retried automatically.
+Blocking or cancellation-suppressing tools still need application-level isolation;
+the runtime cannot claim their remote operations stopped. Later turns bind their
+own tools and deadlines instead of inheriting the closed state.
+
+Enabling the reserve also uses the last legal shared `RunConfig.max_llm_calls`
+request for tool-free finalization. Earlier agents' calls count toward the same
+allowance; it is never reset or increased. After the tool quota is consumed,
+the next model request also removes tools. Excess calls in a tool batch and
+model calls ignoring the tool-free instruction are refused before execution,
+explicitly marked unexecuted. Tool quota refusal no longer aborts the remaining
+finalization opportunity. Further excess model requests still raise the original
+ADK error; a failing model is not guaranteed to produce an answer.
+The private shared-call counter is read only in `adk_compat`, verified against
+the frozen ADK 2.7.1 artifact. An unavailable finite counter fails before tool
+preparation instead of using an independent counter to pretend compatibility.
+The Harness app's `max_llm_calls` also applies to `/run_sse` requests without a
+per-turn override, rather than being lost by delegation to ADK's default handler.
+Apps without a configured call limit retain the original default path.
+
+This policy does not implement fact review or complete error finalization when
+no final answer exists. Failure during finalization, allowance already exhausted
+before this agent starts, and admission failure still require the application's
+authorized delivery contract. Existing review, cancellation, output caps, answer
+retention and history semantics remain. Native completion is an execution status;
+it must not label a partial answer as a completed business investigation.
+
+
+### Studio MR 1654 protocol adaptation
+
+The isolated V11 successor accepts validated `studio-harness/v2.0` requests through
+`HarnessApp(..., protocol_adapter=...)`. The application injects a locked protocol
+artifact and capability declaration; the SDK does not depend on private Core.
+The server validates raw JSON, capabilities and constraints before mapping the
+`agentkit/v1` Definition and `resolved` data to per-turn configuration. `/run` and
+`/run_sse` share the controlled execution chain; legacy flat `harness_config`
+requests remain supported.
+
+AI OPS retains the fixed Codex Core and appends the business `instruction`; a
+Definition cannot select another kernel. Model selection, Responses, read-only
+Skills, knowledge bases and MCP remain subject to current authorization and
+configuration. Partial or null model catalog limits retain the finite server cap.
+`ToolManifest.timeout_ms` is executor metadata; Studio BFF owns the actual
+execution deadline.
+
+This adapter targets MR 1654 commit
+`94b2b04f4e00c1bf8e96dbb9a28219da12b7afa2`. That commit does not switch the Studio
+default sender or implement the full AI OPS UI. Its v2 schema also lacks V11's
+inherited parent deadline contract. This successor therefore declares `a2a=false`
+and `workflow=false` and explicitly rejects v2 delegation; the legacy parent
+deadline path remains. Complete subagent support still requires the shared
+protocol and sender changes. Passing rejection tests is not feature completion.
+
+`python -I scripts/check_aiops_v11.py` uses installed successor SDK/Core artifacts
+to check raw-request rejection, shared contract cases, and two turns through a
+real Codex process with model protocol fixtures, tool removal and history. These
+offline results do not establish live Studio UI, cloud model or resource-service
+acceptance.
 
 ### Codex observability
 
@@ -437,7 +692,7 @@ On top of that:
 - **A `call_llm` span.** ADK opens `call_llm` from its own LLM flow, which this runtime replaces, so the runtime opens the equivalent span itself and writes the prompt, the response and the token usage onto it at the end of the turn. VeADK's whole telemetry chain — the in-memory exporter's session index, trace export, portal metrics, and trace-based evaluation — therefore sees a Codex invocation at all. Mind the granularity: **one span per turn**, not one per inner model call.
 - **`veadk.codex.*` span attributes.** The `call_llm` span also records `transport`, `thread_id`, `turn_id`, `thread_resumed`, `model`, `sandbox`, `approval_mode`, `tool_count`, `status` and `duration_ms` — never prompts, tool arguments or keys.
 - **`usage_metadata`.** The turn's token usage is summed and attached to the single merged final event of that turn, rather than to each intermediate event, so downstream consumers that sum `usage_metadata` across events do not double-count.
-- **`RunConfig(max_llm_calls=...)` is enforced.** The shim charges the budget before every real backend model call. On exhaustion Codex sees a `429 llm_calls_limit` (not a 500, which it would retry — replaying every tool side effect of the turn), and once the turn ends the runtime re-raises `LlmCallsLimitExceededError` to the caller instead of returning whatever partial answer Codex salvaged. On the `direct` transport there is no shim, and Codex announces nothing before it sends a model request, so the runtime charges the budget after each model call instead: the call that crosses the limit completes, one more request may already be in flight and is aborted when the turn is interrupted, and no further call is made.
+- **`RunConfig(max_llm_calls=...)` is enforced.** Both transports charge before each actual model request. The direct relay retains admission errors for the runtime's existing error contract; quota failure is not recorded as business success. Delivery of completed text follows the review and error-preservation rules above.
 
 #### Metrics
 
@@ -461,7 +716,7 @@ The runtime emits the following metrics through the process's OpenTelemetry Mete
 | Configuration | Why |
 | :--- | :--- |
 | `model=...` | The runtime resolves the model from `model_name` and ignores the `model` object entirely, dropping its `api_base`, headers and fallbacks. Set `model_name`. |
-| `generate_content_config=...` | Only `system_instruction` is forwarded; `temperature`, `max_output_tokens`, `thinking_config` and friends are dropped. |
+| `generate_content_config=...` | Codex supports `temperature`, `top_p`, `max_output_tokens`, `presence_penalty` and `frequency_penalty`, with a default output cap of 4096. Other fields, including `thinking_config`, are rejected; use supported model parameters for thinking. Other external runtimes retain their own compatibility checks. |
 | `output_schema=...` | The schema reaches neither the backend nor the prompt, so the model is never asked for it; `state[output_key]` would hold an unvalidated reply or silently be missing. |
 | `planner=...` / `code_executor=...` | Both run as ADK request/response processors, a layer external runtimes never execute. |
 | `include_contents="none"` | External runtimes always send the full conversation history, so this would be silently ignored and prior turns leaked to the model. |
@@ -477,7 +732,7 @@ The runtime emits the following metrics through the process's OpenTelemetry Mete
 | :--- | :--- |
 | `model_name=[primary, fallback...]` | Only the first entry is used; the fallback chain does not apply. |
 | `model_provider` (non-`openai`) | External runtimes do not use the LiteLLM provider prefix; for `dsh`, configure its own `provider` / endpoint, and use each other runtime's own configuration. |
-| `model_extra_config` | Applies to `piagent` / `dsh`. **codex forwards it**: the shim puts `extra_headers` and `extra_body` — including VeADK's Ark defaults for request encryption and prompt caching — onto the backend request, matching the `adk` path. The `direct` transport forwards only `extra_headers`; with a non-empty `extra_body`, `auto` stays on `shim` — see [Codex execution knobs](#codex-execution-knobs). |
+| `model_extra_config` | Applies to `piagent` / `dsh`. Both Codex transports forward request extensions; direct applies output caps and sampling at the actual send boundary and rejects control-field overrides. See [Codex execution knobs](#codex-execution-knobs). |
 | `enable_responses` / `enable_responses_cache` | The Ark Responses API is unused, so `previous_response_id` continuation and response caching do not apply. |
 | `example_store` | Delivered by `ExampleTool.process_llm_request`, a hook external runtimes never call, so no few-shot examples reach the model. |
 | `knowledgebase` | **The knowledge base is silently disabled.** Same root cause: `LoadKnowledgebaseTool.process_llm_request` is what tells the model the knowledge base exists and when to query it, and that hook is never called, so retrieval is never triggered. |

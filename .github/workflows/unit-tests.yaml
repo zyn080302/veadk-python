@@ -19,6 +19,7 @@ on:
     branches:
       - main
     paths:
+      - "examples/codex_ops_assistant/skills/**"
       - '**.py'
       - 'pyproject.toml'
       - 'requirements*.txt'
@@ -27,12 +28,13 @@ on:
       - '.github/workflows/unit-tests.yaml'
   pull_request:
     paths:
-        - '**.py'
-        - 'pyproject.toml'
-        - 'requirements*.txt'
-        - 'tests/tools/cua_mcp/requirements.txt'
-        - 'uv.lock'
-        - '.github/workflows/unit-tests.yaml'
+      - "examples/codex_ops_assistant/skills/**"
+      - '**.py'
+      - 'pyproject.toml'
+      - 'requirements*.txt'
+      - 'tests/tools/cua_mcp/requirements.txt'
+      - 'uv.lock'
+      - '.github/workflows/unit-tests.yaml'
 
 jobs:
   test:
@@ -106,6 +108,8 @@ jobs:
           POSTGRES_DB: veadk_test
         ports:
           - 5432:5432
+        volumes:
+          - /tmp/veadk-postgresql:/var/run/postgresql
         options: >-
           --health-cmd="pg_isready -U veadk_test -d veadk_test"
           --health-interval=10s
@@ -142,7 +146,7 @@ jobs:
       env:
         CODEX_RUN_SMOKE: "1"
         VEADK_TEST_MYSQL_URL: mysql+aiomysql://veadk_test:veadk_test@127.0.0.1:3306/veadk_test
-        VEADK_TEST_POSTGRES_URL: postgresql+asyncpg://veadk_test:veadk_test@127.0.0.1:5432/veadk_test
+        VEADK_TEST_POSTGRES_URL: postgresql+asyncpg://veadk_test:veadk_test@/veadk_test?host=/tmp/veadk-postgresql
       run: |
         source .venv/bin/activate
         # -p no:xdist: this test must not be distributed across workers.

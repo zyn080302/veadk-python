@@ -942,7 +942,9 @@ def _mcp_router_tool(config: dict[str, Any]) -> Any:
         raise ToolLoadError("Tool 'mcp_router' requires url or TOOL_MCP_ROUTER_URL.")
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     return McpToolset(
-        connection_params=StreamableHTTPConnectionParams(url=url, headers=headers)
+        connection_params=StreamableHTTPConnectionParams(
+            url=url, headers=headers, timeout=5.0, sse_read_timeout=300.0
+        )
     )
 
 
@@ -1028,7 +1030,9 @@ def _build_mcp_toolset(server: HarnessMcpServer) -> Any:
         {"Authorization": f"Bearer {server.bear_token}"} if server.bear_token else None
     )
     toolset = McpToolset(
-        connection_params=StreamableHTTPConnectionParams(url=url, headers=headers)
+        connection_params=StreamableHTTPConnectionParams(
+            url=url, headers=headers, timeout=5.0, sse_read_timeout=300.0
+        )
     )
     setattr(toolset, _HARNESS_MCP_SERVER_ATTR, _mcp_server_key(server))
     return toolset
@@ -1217,7 +1221,13 @@ def _replace_skills(
 ) -> None:
     """Replace the harness-selected skill toolset with ``skill_ids``."""
 
-    agent.tools = [tool for tool in agent.tools if not isinstance(tool, SkillToolset)]
+    from veadk.cloud.harness_app.studio_resources import StudioSkillToolset
+
+    agent.tools = [
+        tool
+        for tool in agent.tools
+        if not isinstance(tool, SkillToolset) or isinstance(tool, StudioSkillToolset)
+    ]
     toolset = build_skill_toolset(
         skill_ids,
         download_dir=download_dir,

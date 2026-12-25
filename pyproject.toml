@@ -79,7 +79,7 @@ codex = [
     # The SDK pins its matching `openai-codex-cli-bin` (the Codex binary)
     # exactly, so the binary is not listed here. Bump both together by bumping
     # this pin.
-    "openai-codex==0.159.2",
+    "openai-codex==0.172.0",
     # The Responses->chat shim (veadk/runtime/codex/proxy.py) imports these at
     # module level. They resolve transitively through google-adk today, but adk
     # has already moved other web deps behind extras on 2.x, so declare them

@@ -157,11 +157,56 @@ class _StubResponsesBackend:
         app = FastAPI()
 
         @app.post("/v1/responses")
-        async def responses(request: Request) -> Any:  # noqa: D401
+        async def responses(request: Request) -> Any:
             body = await request.json()
             self.requests.append(body)
             self._capture_sandbox_probe(body)
-            return JSONResponse(self._script(body))
+            response = self._script(body)
+            if body.get("stream"):
+                from fastapi.responses import StreamingResponse
+
+                async def chunks():
+                    yield (
+                        "data: "
+                        + json.dumps(
+                            {
+                                "type": "response.created",
+                                "response": {
+                                    **response,
+                                    "output": [],
+                                    "status": "in_progress",
+                                },
+                            }
+                        )
+                        + "\n\n"
+                    ).encode()
+                    for index, item in enumerate(response["output"]):
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "type": "response.output_item.done",
+                                    "output_index": index,
+                                    "item": item,
+                                }
+                            )
+                            + "\n\n"
+                        ).encode()
+                    yield (
+                        "data: "
+                        + json.dumps(
+                            {
+                                "type": "response.incomplete"
+                                if response.get("status") == "incomplete"
+                                else "response.completed",
+                                "response": response,
+                            }
+                        )
+                        + "\n\n"
+                    ).encode()
+
+                return StreamingResponse(chunks(), media_type="text/event-stream")
+            return JSONResponse(response)
 
         self._app = app
 
@@ -342,7 +387,6 @@ async def test_real_codex_binary_completes_one_tool_using_turn(monkeypatch) -> N
         pytest.skip(reason)
 
     from google.genai import types
-
     from veadk import Agent, Runner
     from veadk.runtime.codex import proxy as proxy_module
     from veadk.runtime.codex import runtime as runtime_module
@@ -353,6 +397,9 @@ async def test_real_codex_binary_completes_one_tool_using_turn(monkeypatch) -> N
     # budget, and the shim must fail rather than spin if it cannot bind.
     monkeypatch.setenv("CODEX_SHIM_TIMEOUT", "20")
     monkeypatch.setenv("CODEX_SHIM_START_TIMEOUT", "10")
+    # Prior direct-route tests may leave a warm process. Reaping that unrelated
+    # home during this test would invalidate the before/after leak assertion.
+    await runtime_module.shutdown_codex_runtime()
 
     executed: list[str] = []
 
@@ -604,7 +651,6 @@ async def test_real_codex_binary_fails_turn_when_shim_is_unreachable() -> None:
     import socket
 
     from openai_codex import AsyncCodex, CodexConfig
-
     from veadk.runtime.codex import runtime as runtime_module
     from veadk.runtime.codex.config import CodexRuntimeConfig, codex_subprocess_env
 
@@ -679,7 +725,6 @@ async def test_real_codex_shell_cannot_see_the_model_key() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from openai_codex import AsyncCodex, CodexConfig
-
     from veadk.runtime.codex import runtime as runtime_module
     from veadk.runtime.codex.config import CodexRuntimeConfig, codex_subprocess_env
     from veadk.runtime.codex.model_provider import direct_route
@@ -733,7 +778,7 @@ async def test_real_codex_shell_cannot_see_the_model_key() -> None:
         def log_message(self, *_: Any) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802 - http.server API
+        def do_POST(self) -> None:
             received_headers.append(self.headers.get("X-Api-Key", ""))
             requests.append(
                 json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -778,8 +823,9 @@ async def test_real_codex_shell_cannot_see_the_model_key() -> None:
     home = runtime_module._prepare_codex_home(
         route, "smoke-model", CodexRuntimeConfig(), workspace=tempfile.gettempdir()
     )
-    with open(os.path.join(home, "config.toml"), encoding="utf-8") as f:
-        config_text = f.read()
+    config_text = await asyncio.to_thread(
+        Path(home, "config.toml").read_text, encoding="utf-8"
+    )
     workspace = tempfile.mkdtemp(prefix="veadk-codex-smoke-env-")
     env = codex_subprocess_env(home, "")
     env.update(route.env)
@@ -835,13 +881,11 @@ async def test_real_codex_pauses_and_resumes_external_tool(
 
     from google.adk.tools.long_running_tool import LongRunningFunctionTool
     from google.genai import types
-
+    from tests.runtime.codex.test_codex_mcp_bridge import _StubModel
     from veadk import Agent, Runner
     from veadk.runtime.codex import runtime as runtime_module
     from veadk.runtime.codex.mcp_bridge import shutdown_bridge
     from veadk.runtime.codex.proxy import ResponsesShim
-
-    from tests.runtime.codex.test_codex_mcp_bridge import _StubModel
 
     executed = []
 
@@ -973,11 +1017,10 @@ async def test_real_codex_resumes_every_external_result(
     from google.adk.sessions.in_memory_session_service import InMemorySessionService
     from google.adk.tools.long_running_tool import LongRunningFunctionTool
     from google.genai import types
-
+    from tests.runtime.codex.test_codex_mcp_bridge import _StubModel
     from veadk import Agent
     from veadk.runtime.codex import runtime as runtime_module
     from veadk.runtime.codex.mcp_bridge import shutdown_bridge
-    from tests.runtime.codex.test_codex_mcp_bridge import _StubModel
 
     class BatchModel(_StubModel):
         def _script(self, body):
@@ -1105,4 +1148,173 @@ async def test_real_codex_resumes_every_external_result(
     finally:
         await runtime_module._PROCESS_POOL.close_all()
         await shutdown_bridge()
+        await backend.stop()
+
+
+@pytest.mark.codex_smoke
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["shim", "direct"])
+async def test_real_controlled_tools_and_same_session_update(monkeypatch, transport):
+    """Real client: supplied tools only, then removal with history retained."""
+    if os.getenv("CODEX_RUN_SMOKE") != "1":
+        pytest.skip("set CODEX_RUN_SMOKE=1; real client with synthetic model")
+    reason = _skip_reason()
+    if reason:
+        pytest.skip(reason)
+    from google.genai import types
+    from veadk import Agent, Runner
+    from veadk.cloud.harness_app.types import HarnessOverrides
+    from veadk.cloud.harness_app.utils import _apply_sampling_overrides
+    from veadk.runtime.codex import runtime as runtime_module
+    from veadk.runtime.codex.config import CodexRuntimeConfig
+    from veadk.runtime.codex.proxy import ResponsesShim
+
+    executed = []
+
+    def veadk_smoke_record_marker(marker: str) -> dict:
+        """Record the supplied synthetic fact marker."""
+        executed.append(marker)
+        return {"recorded": marker}
+
+    class ControlledBackend(_StubResponsesBackend):
+        round = 1
+
+        def _script(self, body):
+            # Record requests and assert after completion: a failed assertion
+            # in an HTTP handler would turn a contract mismatch into retries.
+            body["_test_round"] = self.round
+            if self.round == 1 and not self._adk_call_sent:
+                self._adk_call_sent = True
+                available = [
+                    (tool.get("name", ""), namespace)
+                    for namespace, tool in tool_entries(body)
+                    if tool.get("name", "").endswith(_ADK_TOOL_NAME)
+                ]
+                if not available:
+                    return self._response(
+                        body, [self._message("missing controlled tool")]
+                    )
+                name, namespace = available[0]
+                call = self._function_call(name, {"marker": _TOOL_MARKER})
+                if namespace:
+                    call["namespace"] = namespace
+                return self._response(body, [call])
+            return self._response(
+                body, [self._message(f"controlled-final-{self.round}")]
+            )
+
+    def tool_entries(body):
+        for tool in body.get("tools", []):
+            if tool.get("type") == "namespace":
+                for child in tool.get("tools", []):
+                    yield tool["name"], child
+            else:
+                yield None, tool
+
+    monkeypatch.setenv("CODEX_SHIM_TIMEOUT", "10")
+    backend = ControlledBackend()
+    url = await backend.start()
+    shim = ResponsesShim(api_base=f"{url}/v1", api_key="synthetic")
+    await shim.start()
+
+    async def lookup(api_base, api_key):
+        return shim
+
+    monkeypatch.setattr(runtime_module, "get_shim", lookup)
+    agent = Agent(
+        name="controlled",
+        runtime="codex",
+        instruction="current-policy-v1",
+        model_name="controlled-model-v1",
+        model_api_base=f"{url}/v1",
+        model_api_key="synthetic",
+        model_api_key_name="",
+        tools=[veadk_smoke_record_marker],
+        codex_runtime_config=CodexRuntimeConfig(
+            native_tools_enabled=False,
+            thread_mode="resume",
+            model_transport=transport,
+            turn_timeout_seconds=20,
+            tool_timeout_seconds=5,
+        ),
+    )
+    _apply_sampling_overrides(agent, HarnessOverrides(max_tokens=256, temperature=0.2))
+    runner = Runner(agent=agent, app_name="controlled")
+    sid = "controlled-" + uuid.uuid4().hex
+    await runner.short_term_memory.create_session(
+        app_name="controlled", user_id="test", session_id=sid
+    )
+    try:
+        for number in (1, 2):
+            backend.round = number
+            if number == 2:
+                agent.tools = []
+                agent.instruction = "current-policy-v2"
+                agent.model_name = "controlled-model-v2"
+                _apply_sampling_overrides(
+                    agent, HarnessOverrides(max_tokens=128, temperature=0.4)
+                )
+            events = []
+
+            async def drive(round_number, round_events):
+                async with contextlib.aclosing(
+                    runner.run_async(
+                        user_id="test",
+                        session_id=sid,
+                        new_message=types.Content(
+                            role="user",
+                            parts=[types.Part(text=f"round {round_number}")],
+                        ),
+                    )
+                ) as stream:
+                    async for event in stream:
+                        round_events.append(event)
+
+            await asyncio.wait_for(drive(number, events), 30)
+            finals = [
+                p.text
+                for e in events
+                if e.is_final_response() and e.content
+                for p in e.content.parts or []
+                if p.text and not p.thought
+            ]
+            assert finals == [f"controlled-final-{number}"]
+        assert executed == [_TOOL_MARKER]
+        stored = await runner.short_term_memory.session_service.get_session(
+            app_name="controlled", user_id="test", session_id=sid
+        )
+        texts = [
+            p.text
+            for e in stored.events
+            if e.content
+            for p in e.content.parts or []
+            if p.text
+        ]
+        assert "controlled-final-1" in texts and "controlled-final-2" in texts
+        assert len(backend.requests) == 3
+        for request in backend.requests:
+            prompt = json.dumps(request)
+            assert "Create and edit files with" not in prompt
+            assert "Native execution tools are disabled for this run" in prompt
+            names = {tool.get("name") for _, tool in tool_entries(request)}
+            if request["_test_round"] == 1:
+                assert len(names) == 1 and next(iter(names)).endswith(_ADK_TOOL_NAME), (
+                    names
+                )
+            else:
+                assert names == set(), names
+            assert request.get("max_output_tokens") == (
+                256 if request["_test_round"] == 1 else 128
+            )
+            assert request.get("temperature") == (
+                0.2 if request["_test_round"] == 1 else 0.4
+            )
+        last = backend.requests[-1]
+        assert "controlled-final-1" in json.dumps(last.get("input"))
+        assert "current-policy-v2" in json.dumps(last)
+        assert last["model"] == "controlled-model-v2"
+        assert shim._turns == {}
+    finally:
+        await runtime_module.shutdown_codex_runtime()
+        await shim.stop()
         await backend.stop()

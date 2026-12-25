@@ -51,7 +51,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncGenerator, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, cast
 
 from openai_codex import (  # type: ignore[import-not-found]
     ApprovalMode,
@@ -70,6 +70,10 @@ from veadk.runtime.agent_transfer import build_transfer_tool
 from veadk.runtime.agent_transfer import get_transfer_targets
 from veadk.runtime.agent_transfer import run_transferred_agent
 from veadk.runtime.agent_transfer import transfer_agent_name
+from veadk.runtime.codex.provider_extension import (
+    CodexProviderEndpoint,
+    wrap_provider_executors,
+)
 from veadk.runtime.codex.execution_control import CodexToolIterationLimitError
 from veadk.runtime.codex.config import CodexRuntimeConfig
 from veadk.runtime.codex.config import codex_subprocess_env
@@ -81,7 +85,10 @@ from veadk.runtime.codex.mcp_bridge import shutdown_bridge
 from veadk.runtime.codex.model_provider import CodexModelRoute
 from veadk.runtime.codex.model_provider import direct_route
 from veadk.runtime.codex.model_provider import pinned_codex_settings
+from veadk.runtime.codex.model_provider import native_tool_settings
 from veadk.runtime.codex.model_provider import resolve_transport
+from veadk.runtime.codex.responses_relay import RelayTurn, get_relay, shutdown_relay
+from veadk.runtime.codex.sampling import model_body
 from veadk.runtime.codex.model_provider import shim_route
 from veadk.runtime.codex.process_pool import CodexProcessLease
 from veadk.runtime.codex.process_pool import CodexProcessPool
@@ -119,6 +126,7 @@ from veadk.runtime.codex.turn_control import CodexTurnAdmissionTimeout
 from veadk.runtime.codex.turn_control import CodexTurnTimeout
 from veadk.runtime.codex.turn_control import SessionTurnLocks
 from veadk.runtime.codex.turn_control import TurnCompletion
+from veadk.runtime.codex.turn_control import CodexTurnFailed
 from veadk.runtime.codex.turn_control import TurnSlots
 from veadk.runtime.codex.turn_control import interrupt_turn
 from veadk.runtime.codex.turn_control import run_with_turn_timeout
@@ -150,6 +158,7 @@ from veadk.runtime.model_callbacks import (
 )
 from veadk.utils.adk_compat import get_event_function_responses
 from veadk.utils.adk_compat import is_adk_gte
+from veadk.utils.adk_compat import remaining_llm_calls
 from veadk.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -314,6 +323,19 @@ _DIRECT_TOOL_AVAILABILITY_NOTE = (
     "- `apply_patch` is not one of them. Create and edit files with "
     "`exec_command` instead (for example a `cat > file <<'EOF'` heredoc)."
 )
+_CONTROLLED_TOOL_AVAILABILITY_NOTE = (
+    "Tools available on this run:\n"
+    "- Native execution tools are disabled for this run. Use only the tools "
+    "advertised for the current turn; do not try shell, file editing, scripts, "
+    "or alternative execution channels.\n"
+    "- There is no interactive user-input channel during this run. Answer "
+    "the current question with the available evidence and identify specific "
+    "missing information.\n"
+    "- Distinguish information not provided or not queried, failed queries, "
+    "and successful queries with no matches. Missing evidence does not show "
+    "that records do not exist. Keep hypotheses separate from observations "
+    "and do not report correlation as a confirmed cause."
+)
 
 
 class CodexRuntime(BaseRuntime):
@@ -322,6 +344,60 @@ class CodexRuntime(BaseRuntime):
     name = "codex"
 
     async def run_async(
+        self, agent: "Agent", ctx: "InvocationContext"
+    ) -> AsyncGenerator["Event", None]:
+        config = CodexRuntimeConfig.from_agent(agent)
+        try:
+            if (
+                config.deadline_unix_ms is not None
+                and config.deadline_unix_ms / 1000 <= time.time()
+            ):
+                raise CodexTurnAdmissionTimeout(config.turn_timeout_seconds or 0)
+            async with contextlib.aclosing(self._run_async(agent, ctx)) as stream:
+                async for event in stream:
+                    yield event
+        except CodexTurnAdmissionTimeout as error:
+            if config.deadline_unix_ms is None:
+                raise
+            # A late tool receipt may still carry useful same-invocation facts.
+            # Skip native setup and investigation, retaining the existing
+            # bounded error-delivery/review contract and real cancellation.
+            remaining = min(
+                config.delivery_timeout_seconds,
+                config.deadline_unix_ms / 1000
+                + config.delivery_timeout_seconds
+                - time.time(),
+            )
+            if remaining <= 0:
+                raise
+            async with asyncio.timeout(remaining):
+                call = await build_runtime_llm_request(
+                    agent, ctx, model=self._resolve_model(agent), tools_dict={}
+                )
+                response = await run_on_model_error_callbacks(
+                    agent, ctx, error, call.llm_request, call.model_response_event
+                )
+                if response is None:
+                    raise error
+                event = llm_response_to_event(
+                    call.llm_request, response, call.model_response_event
+                )
+                _scope_event(event, ctx)
+                event.custom_metadata = {
+                    **(event.custom_metadata or {}),
+                    "codex_run_status": "failed",
+                    "codex_reply_emitted": bool(
+                        event.content
+                        and any(
+                            part.text and not part.thought
+                            for part in event.content.parts or []
+                        )
+                    ),
+                    "codex_error_type": type(error).__name__,
+                }
+                yield event
+
+    async def _run_async(
         self, agent: "Agent", ctx: "InvocationContext"
     ) -> AsyncGenerator["Event", None]:
         model = self._resolve_model(agent)
@@ -340,16 +416,39 @@ class CodexRuntime(BaseRuntime):
             if runtime_config.turn_timeout_seconds
             else None
         )
+        caller_delivery_deadline = None
+        if runtime_config.deadline_unix_ms is not None:
+            caller_deadline = loop.time() + (
+                runtime_config.deadline_unix_ms / 1000 - time.time()
+            )
+            turn_deadline = min(turn_deadline or caller_deadline, caller_deadline)
+            caller_delivery_deadline = (
+                caller_deadline + runtime_config.delivery_timeout_seconds
+            )
+        query_deadline = (
+            turn_deadline - runtime_config.finalization_reserve_seconds
+            if turn_deadline is not None and runtime_config.finalization_reserve_seconds
+            else None
+        )
+        if query_deadline is not None:
+            # Validate the shared counter before acquiring resources or tools.
+            # Exhausted upstream calls do not authorize a new investigation.
+            if remaining_llm_calls(ctx) == 0:
+                _charge_llm_call(ctx)
+
+        def _model_calls_exhausted() -> bool:
+            return remaining_llm_calls(ctx) == 0
 
         async def _await_setup(awaitable: Any) -> Any:
             """Await pre-turn work within the invocation's shared deadline."""
             if turn_deadline is None:
                 return await awaitable
-            remaining = max(0.0, turn_deadline - loop.time())
+            deadline = turn_deadline
+            remaining = max(0.0, deadline - loop.time())
             try:
                 return await asyncio.wait_for(awaitable, timeout=remaining)
             except (TimeoutError, asyncio.TimeoutError) as e:
-                if loop.time() >= turn_deadline:
+                if loop.time() >= deadline:
                     raise CodexTurnAdmissionTimeout(
                         runtime_config.turn_timeout_seconds or 0
                     ) from e
@@ -381,34 +480,55 @@ class CodexRuntime(BaseRuntime):
             # reaches ADK tools through the MCP bridge. "shim" executes them in
             # the in-process Responses-to-chat adapter.
             transport = resolve_transport(runtime_config, api_base)
-            if transport == "direct" and _model_extra_body(agent):
-                if runtime_config.model_transport == "auto":
-                    logger.info(
-                        "codex_transport_fallback invocation_id=%s transport=shim "
-                        "reason=extra_body_requires_shim",
-                        ctx.invocation_id,
+            provider_endpoint = None
+            if runtime_config.provider_factory is not None:
+                provider_endpoint = await _await_setup(
+                    lock_stack.enter_async_context(
+                        runtime_config.provider_factory(agent, ctx)
                     )
-                    transport = "shim"
-                else:
-                    logger.warning(
-                        "codex_extra_body_ignored invocation_id=%s detail=the "
-                        "direct transport cannot forward model_extra_config "
-                        "extra_body; use model_transport='shim' to keep it",
-                        ctx.invocation_id,
-                    )
+                )
+                if not isinstance(provider_endpoint, CodexProviderEndpoint):
+                    raise TypeError("Provider factory must yield CodexProviderEndpoint")
+                api_base, api_key = (
+                    provider_endpoint.api_base,
+                    provider_endpoint.api_key,
+                )
+            sampling_body = model_body(agent)
             shim = (
                 await _await_setup(get_shim(api_base, api_key))
                 if transport == "shim"
                 else None
             )
             bridge = await _await_setup(get_bridge()) if transport == "direct" else None
+            relay = await _await_setup(get_relay()) if transport == "direct" else None
+            relay_token = (
+                relay.token(
+                    (
+                        id(ctx.session_service),
+                        ctx.session.app_name,
+                        ctx.session.user_id,
+                        ctx.session.id,
+                        agent.name,
+                    ),
+                    api_base,
+                    api_key,
+                )
+                if relay is not None
+                else None
+            )
+            relay_state: RelayTurn | None = None
+            relay_registered = False
             route: CodexModelRoute = (
                 shim_route(shim.url or "", "")
                 if shim is not None
-                else direct_route(
-                    api_base, api_key, extra_headers=_model_extra_headers(agent)
-                )
+                else direct_route(relay.url, relay_token)
             )
+            if relay is not None:
+                # The relay counts each physical request before sending it.
+                # Do not multiply retries across Codex and HTTP clients.
+                route.provider_config.update(
+                    request_max_retries=0, stream_max_retries=0
+                )
             workspace, workspace_created = _prepare_workspace_state(runtime_config, ctx)
             _check_setup_deadline()
             await _await_setup(_maybe_reap_workspaces(runtime_config))
@@ -460,10 +580,26 @@ class CodexRuntime(BaseRuntime):
         process_fingerprint = ""
         lease: CodexProcessLease | None = None
 
+        def _finalization_required() -> bool:
+            if _model_calls_exhausted():
+                return True
+            state = (
+                bridge.turn_state(bridge_token)
+                if bridge is not None and bridge_token is not None
+                else None
+            )
+            return (
+                state is not None
+                and runtime_config.max_tool_iterations is not None
+                and state.calls >= runtime_config.max_tool_iterations
+            )
+
         def _turn_error() -> BaseException | None:
             """The error that aborted this turn outside the event stream."""
             if shim is not None:
                 return shim.turn_error(turn_token)
+            if relay_state is not None and relay_state.error is not None:
+                return relay_state.error
             if direct_turn_error is not None:
                 return direct_turn_error
             state = (
@@ -521,8 +657,16 @@ class CodexRuntime(BaseRuntime):
             # did.
             with bind_workspace(workspace):
                 resumed_events = [
-                    *await _await_setup(resume_authenticated_tools(tool_bundle, ctx)),
-                    *await _await_setup(resume_confirmed_tools(tool_bundle, ctx)),
+                    *await _await_setup(
+                        resume_authenticated_tools(
+                            tool_bundle, ctx, query_deadline=query_deadline
+                        )
+                    ),
+                    *await _await_setup(
+                        resume_confirmed_tools(
+                            tool_bundle, ctx, query_deadline=query_deadline
+                        )
+                    ),
                 ]
         except BaseException as e:
             logger.error(
@@ -566,6 +710,8 @@ class CodexRuntime(BaseRuntime):
             try:
                 if shim is not None and turn_token is not None:
                     await shim.close_turn(turn_token)
+                if relay is not None and relay_token is not None and relay_registered:
+                    await relay.close_turn(relay_token)
             finally:
                 if bridge is not None and bridge_token is not None:
                     bridge.unregister_turn(bridge_token)
@@ -688,6 +834,9 @@ class CodexRuntime(BaseRuntime):
             bound_executors = bind_workspace_to_executors(
                 tool_bundle.executors, workspace
             )
+            bound_executors = wrap_provider_executors(
+                provider_endpoint, bound_executors
+            )
             # The MCP bridge registers below, once it is known whether a warm
             # process (whose token is fixed in its env) serves this turn.
             if shim is not None:
@@ -696,7 +845,10 @@ class CodexRuntime(BaseRuntime):
                     bound_executors,
                     max_tool_iterations=runtime_config.max_tool_iterations,
                     invocation_id=ctx.invocation_id,
-                    model_extra_config=agent.model_extra_config,
+                    model_extra_config={
+                        **(agent.model_extra_config or {}),
+                        "extra_body": sampling_body,
+                    },
                     on_model_call=lambda: _charge_llm_call(ctx),
                 )
             # Keep privileged instructions out of the user transcript. The SDK
@@ -721,7 +873,9 @@ class CodexRuntime(BaseRuntime):
                     system_instruction_to_text(
                         runtime_call.llm_request.config.system_instruction
                     ).strip(),
-                    _TOOL_AVAILABILITY_NOTE
+                    _CONTROLLED_TOOL_AVAILABILITY_NOTE
+                    if not runtime_config.native_tools_enabled
+                    else _TOOL_AVAILABILITY_NOTE
                     if shim is not None
                     else _DIRECT_TOOL_AVAILABILITY_NOTE,
                 )
@@ -792,6 +946,28 @@ class CodexRuntime(BaseRuntime):
             # The shim route was built before its turn token existed, so its
             # env is not used: `codex_subprocess_env` sets the token itself.
             subprocess_env = codex_subprocess_env(codex_home, turn_token or "")
+            if relay is not None and relay_token is not None:
+                relay_state = RelayTurn(
+                    api_base=api_base,
+                    api_key=api_key,
+                    headers=_model_extra_headers(agent),
+                    body=sampling_body,
+                    deadline=turn_deadline
+                    if turn_deadline is not None
+                    else loop.time() + 300,
+                    on_model_call=lambda: _charge_llm_call(ctx),
+                    query_deadline=query_deadline,
+                    finalization_required=(
+                        _finalization_required if query_deadline is not None else None
+                    ),
+                    allowed_tools=(
+                        frozenset(tool_bundle.executors)
+                        if not runtime_config.native_tools_enabled
+                        else None
+                    ),
+                )
+                relay.register(relay_token, relay_state)
+                relay_registered = True
             thread_config: dict[str, Any] | None = None
             uses_bridge = bridge is not None and bool(tool_bundle.specs)
             guarded_bridge = (
@@ -803,6 +979,9 @@ class CodexRuntime(BaseRuntime):
             if bridge is not None:
                 subprocess_env.update(route.env)
                 direct_config = route.thread_config()
+                _merge_settings(direct_config, native_tool_settings(runtime_config))
+                if runtime_config.compact_prompt is not None:
+                    direct_config["compact_prompt"] = runtime_config.compact_prompt
                 if runtime_config.auto_compact_token_limit:
                     direct_config["model_auto_compact_token_limit"] = (
                         runtime_config.auto_compact_token_limit
@@ -915,6 +1094,10 @@ class CodexRuntime(BaseRuntime):
                     otel_context=_current_otel_context(),
                     max_tool_iterations=runtime_config.max_tool_iterations,
                     on_error=event_queue.put,
+                    query_deadline=query_deadline,
+                    model_calls_exhausted=(
+                        _model_calls_exhausted if query_deadline is not None else None
+                    ),
                     token=process_token,
                 )
                 assert bridge_token is not None
@@ -991,6 +1174,57 @@ class CodexRuntime(BaseRuntime):
         # the held-back one are buffered behind it rather than overtaking it.
         merge_target: "Event | None" = None
         thread: Any = None
+        final_text_events: list[Event] = []
+        latest_token_usage: dict[str, Any] = {}
+        finalization_started = False
+        final_delivered = False
+        native_terminal_status: str | None = None
+        native_error: Event | None = None
+        delivery_deadline: float | None = None
+
+        async def _await_delivery(callback: Awaitable[Any]) -> Any:
+            nonlocal delivery_deadline, run_status
+            if delivery_deadline is None:
+                delivery_deadline = (
+                    time.monotonic() + runtime_config.delivery_timeout_seconds
+                )
+                if caller_delivery_deadline is not None:
+                    delivery_deadline = min(delivery_deadline, caller_delivery_deadline)
+            # Review and error recovery consume one window. wait_for also
+            # cancels an unstarted coroutine when no time remains, so a failed
+            # review cannot restart delivery or leak a callback coroutine.
+            try:
+                return await asyncio.wait_for(
+                    callback, timeout=max(0.0, delivery_deadline - time.monotonic())
+                )
+            except asyncio.CancelledError:
+                # Error callbacks run inside the exception handler, outside
+                # the normal cancellation branch below.
+                run_status = "cancelled"
+                raise
+
+        async def _finalize_response() -> "Event":
+            nonlocal finalization_started
+            finalization_started = True
+            llm_response = final_events_to_llm_response(final_text_events)
+            usage_metadata = build_turn_usage_metadata(latest_token_usage)
+            codex_metrics.record_tokens(transport, latest_token_usage.get("total"))
+            if usage_metadata is not None:
+                llm_response.usage_metadata = usage_metadata
+            llm_response = await _await_delivery(
+                run_after_model_callbacks(
+                    agent, ctx, llm_response, runtime_call.model_response_event
+                )
+            )
+            _emit_telemetry_once(llm_response)
+            result = llm_response_to_event(
+                runtime_call.llm_request,
+                llm_response,
+                runtime_call.model_response_event,
+            )
+            _scope_event(result, ctx)
+            return result
+
         try:
             await _await_setup(lease.__aenter__())
             async with lease:
@@ -1108,7 +1342,6 @@ class CodexRuntime(BaseRuntime):
                 # earlier turn, so the turn's share is `total` minus the thread
                 # total from before its first model call (`total - last` of the
                 # first update).
-                latest_token_usage: dict[str, Any] = {}
                 usage_baseline: dict[str, Any] = {}
 
                 async def _pump_codex() -> None:
@@ -1163,7 +1396,11 @@ class CodexRuntime(BaseRuntime):
                                     # each call; here the call has already
                                     # happened, so the turn is stopped as soon
                                     # as the call that crossed the limit ends.
-                                    if bridge is not None and direct_turn_error is None:
+                                    if (
+                                        bridge is not None
+                                        and relay is None
+                                        and direct_turn_error is None
+                                    ):
                                         try:
                                             _charge_llm_call(ctx)
                                         except Exception as e:  # noqa: BLE001
@@ -1230,7 +1467,6 @@ class CodexRuntime(BaseRuntime):
                 # last-writer-wins on whichever preamble arrived last. Buffering
                 # only when an after-model callback happens to be registered
                 # also made the event shape depend on plugin installation.
-                final_text_events: list[Event] = []
                 transfer_requested = False
                 deferred_transfer_event: Event | None = None
                 bridge_interrupted = False
@@ -1259,6 +1495,11 @@ class CodexRuntime(BaseRuntime):
                             await watchdog
                         raise queued
                     event = queued
+                    metadata = event.custom_metadata or {}
+                    if metadata.get("codex_event_type") == "turn_complete":
+                        native_terminal_status = metadata.get("status")
+                    if event.error_code and not event.partial:
+                        native_error = event
                     # A bridged tool that needs the user (credential or
                     # confirmation) or handed control to another agent has
                     # already emitted its ADK request event. Codex would keep
@@ -1338,32 +1579,41 @@ class CodexRuntime(BaseRuntime):
                 if shim_error is not None:
                     raise shim_error
 
+                # A native failure is often an ordinary turn/completed
+                # notification, not a Python transport exception. It must
+                # choose error recovery and retain failure accounting. An EOF
+                # without the terminal notification is not successful either.
+                # An ADK tool can deliberately pause the native loop while
+                # waiting for external data, credentials or confirmation.
+                # Preserve its durable events and callback bookkeeping; this
+                # is distinct from a user cancellation. A missing/failed
+                # terminal or transport failure still takes the error path.
+                paused_for_tool = (
+                    native_terminal_status == "interrupted"
+                    and bridge_interrupted
+                    and native_error is None
+                )
+                if native_terminal_status == "interrupted" and not paused_for_tool:
+                    raise asyncio.CancelledError()
+                if native_terminal_status != "completed" and not paused_for_tool:
+                    raise CodexTurnFailed(
+                        native_terminal_status or "unknown",
+                        native_error.error_code if native_error else "codex_error",
+                        (native_error.custom_metadata or {}).get("http_status_code")
+                        if native_error
+                        else None,
+                    )
+
                 # One merged response per turn, always: after-model callbacks
                 # must run on every turn (ADK does, and the harness collects
                 # token usage only through them), so this is not gated on there
                 # being text to emit.
-                llm_response = final_events_to_llm_response(final_text_events)
-                usage_metadata = build_turn_usage_metadata(latest_token_usage)
-                codex_metrics.record_tokens(transport, latest_token_usage.get("total"))
-                if usage_metadata is not None:
-                    llm_response.usage_metadata = usage_metadata
-                llm_response = await run_after_model_callbacks(
-                    agent,
-                    ctx,
-                    llm_response,
-                    runtime_call.model_response_event,
-                )
-                _emit_telemetry_once(llm_response)
-                event = llm_response_to_event(
-                    runtime_call.llm_request,
-                    llm_response,
-                    runtime_call.model_response_event,
-                )
-                _scope_event(event, ctx)
+                event = await _finalize_response()
                 if event.content and event.content.parts:
                     if merge_target is not None:
                         yield merge_target
                         merge_target = None
+                    final_delivered = True
                     yield event
                 elif merge_target is not None:
                     # A tool-only turn: the merged event has no text, and a
@@ -1441,6 +1691,7 @@ class CodexRuntime(BaseRuntime):
                     )
             raise
         except BaseException as e:
+            run_status = "failed"
             if isinstance(e, CodexTurnTimeout):
                 run_status = "timeout"
             # Read the shim's recorded error *before* the `finally`'s
@@ -1478,15 +1729,40 @@ class CodexRuntime(BaseRuntime):
                 held, merge_target = merge_target, None
                 if held is not None:
                     yield held
+            # A completed native turn can be followed by a transport failure.
+            # Preserve its answer through the same review callbacks, exactly
+            # once. Failed/interrupted native turns and unreviewed drafts do
+            # not qualify, and the original execution failure still propagates.
+            if (
+                isinstance(e, Exception)
+                and completion is not None
+                and completion.status == "completed"
+                and final_text_events
+                and not finalization_started
+            ):
+                event = await _finalize_response()
+                if event.content and any(
+                    part.text and not part.thought for part in event.content.parts or []
+                ):
+                    event.custom_metadata = {
+                        **(event.custom_metadata or {}),
+                        "codex_run_status": run_status,
+                        "codex_reply_emitted": True,
+                        "codex_error_type": type(e).__name__,
+                    }
+                    final_delivered = True
+                    yield event
             # `runtime_call` is always bound here: it is assigned in the
             # preceding block, whose handler re-raises on failure.
-            if isinstance(e, Exception):
-                fallback = await run_on_model_error_callbacks(
-                    agent,
-                    ctx,
-                    e,
-                    runtime_call.llm_request,
-                    runtime_call.model_response_event,
+            if isinstance(e, Exception) and not final_delivered:
+                fallback = await _await_delivery(
+                    run_on_model_error_callbacks(
+                        agent,
+                        ctx,
+                        e,
+                        runtime_call.llm_request,
+                        runtime_call.model_response_event,
+                    )
                 )
                 if fallback is not None:
                     event = llm_response_to_event(
@@ -1495,9 +1771,25 @@ class CodexRuntime(BaseRuntime):
                         runtime_call.model_response_event,
                     )
                     _scope_event(event, ctx)
+                    final_delivered = bool(
+                        event.is_final_response()
+                        and event.content
+                        and any(
+                            part.text and not part.thought
+                            for part in event.content.parts or []
+                        )
+                    )
+                    event.custom_metadata = {
+                        **(event.custom_metadata or {}),
+                        "codex_run_status": run_status,
+                        "codex_reply_emitted": final_delivered,
+                        "codex_error_type": type(e).__name__,
+                    }
                     _emit_telemetry_once(fallback)
                     yield event
-                    run_status = "completed"
+                    # A callback may recover a useful reply without completing
+                    # the failed investigation. Keep failure metrics and avoid
+                    # reusing the failed native execution as a healthy process.
                     return
             # A `GeneratorExit` means the consumer stopped iterating, not that
             # the model failed: recording it would overwrite a completed span's
@@ -1743,6 +2035,7 @@ def _prepare_codex_home(
         "on-request" if runtime_config.approval_mode == "auto_review" else "never"
     )
     settings = pinned_codex_settings()
+    _merge_settings(settings, native_tool_settings(runtime_config))
     profile = _sandbox_profile(runtime_config, workspace, home)
     if profile is not None:
         _merge_settings(settings, profile)
@@ -1899,6 +2192,7 @@ async def shutdown_codex_runtime() -> None:
     await _PROCESS_POOL.close_all()
     await shutdown_bridge()
     await shutdown_shims()
+    await shutdown_relay()
 
 
 async def _take_warm_process(
@@ -2283,13 +2577,7 @@ def _toml_value(value: Any) -> str:
 
 
 def _model_extra_headers(agent: "Agent") -> dict[str, str] | None:
-    """The agent's extra model headers, for the direct transport's provider.
-
-    The shim forwards ``model_extra_config`` headers (Ark attribution and
-    encryption defaults) on every backend call; the direct transport hands the
-    same headers to Codex's provider instead. ``extra_body`` has no provider
-    equivalent and is not forwarded on this transport.
-    """
+    """Optional provider headers consumed in memory by the direct relay."""
     from veadk.runtime.codex.proxy import _split_model_extra_config
 
     headers, _ = _split_model_extra_config(agent.model_extra_config)
