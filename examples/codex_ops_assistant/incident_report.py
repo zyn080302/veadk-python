@@ -38,6 +38,20 @@ def format_complete(text: str) -> bool:
     return headings == list(HEADINGS)
 
 
+def normalize_title(text: str) -> str:
+    """Keep a reviewed title suffix as text under the fixed report heading.
+
+    Only normalize the first, known report heading. Leave all later content
+    untouched; missing, reordered or additional sections still fail validation.
+    """
+    title, newline, body = text.partition("\n")
+    for separator in ("：", ":"):
+        prefix = HEADINGS[0] + separator
+        if title.startswith(prefix) and (subtitle := title[len(prefix) :].strip()):
+            return HEADINGS[0] + "\n\n" + subtitle + newline + body
+    return text
+
+
 def evidence_report(question: str, sources, omitted: bool) -> str:
     """Render attributed facts without another query, model call or inference."""
     excerpts = []

@@ -633,6 +633,8 @@ def _authorization_failure(error: BaseException) -> bool:
 
 
 def _response(callback_context, state, text):
+    if incident_report.enabled(callback_context._invocation_context.agent):
+        text = incident_report.normalize_title(text)
     state.final = text
     receipt = {
         "policy": POLICY_VERSION,

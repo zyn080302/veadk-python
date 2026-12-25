@@ -205,3 +205,49 @@ async def test_incident_report_reaches_native_review_and_recreated_history(
     finally:
         await shutdown_codex_runtime()
         await backend.stop()
+
+
+@pytest.mark.parametrize("separator", ["：", ": "])
+def test_reviewed_incident_title_suffix_preserves_body_and_receipt(separator):
+    cb = context(QUESTION)
+    cb._invocation_context.agent.aiops_report_format = "incident-report"
+    _, state = delivery._context(cb)
+    state.review_started = True
+    state.outcome = "corrected"
+    state.calls = 1
+    subtitle = "库存服务错误率短时上升"
+    original = REPORT.replace(HEADINGS[0], HEADINGS[0] + separator + subtitle, 1)
+    response = delivery._response(cb, state, original)
+    text = response.content.parts[0].text
+    assert text.startswith(HEADINGS[0] + "\n\n" + subtitle + "\n")
+    assert text[text.index(HEADINGS[1]) :] == original[original.index(HEADINGS[1]) :]
+    assert state.final == text
+    assert cb.state["aiops:last_delivery"]["report_format_complete"] is True
+    assert cb.state["aiops:last_delivery"]["calls"] == 1
+    assert cb.state["aiops:last_delivery"]["outcome"] == "corrected"
+    assert delivery._response(cb, state, text).content.parts[0].text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [REPORT, "# 其他报告：原样保留\n正文", "```markdown\n# 运维诊断报告：引用\n```"],
+)
+def test_incident_title_normalization_preserves_other_text(text):
+    cb = context(QUESTION)
+    cb._invocation_context.agent.aiops_report_format = "incident-report"
+    _, state = delivery._context(cb)
+    assert delivery._response(cb, state, text).content.parts[0].text == text
+
+
+def test_title_normalization_does_not_hide_missing_sections_or_affect_other_agents():
+    original = "# 运维诊断报告：故障范围未知\n\n## 当前判断\n缺少足够事实。"
+    cb = context(QUESTION)
+    cb._invocation_context.agent.aiops_report_format = "incident-report"
+    _, state = delivery._context(cb)
+    delivery._response(cb, state, original)
+    assert cb.state["aiops:last_delivery"]["report_format_complete"] is False
+    ordinary = context(QUESTION)
+    _, state = delivery._context(ordinary)
+    assert (
+        delivery._response(ordinary, state, original).content.parts[0].text == original
+    )
