@@ -158,6 +158,59 @@ def lean_codex_config() -> dict[str, Any]:
     return config
 
 
+def native_tool_settings(config: CodexRuntimeConfig) -> dict[str, Any]:
+    """Apply the same tool policy to the process and every direct thread.
+
+    The flags are supported by the pinned 0.172 client. Read-only filesystem
+    isolation alone does not disable shell execution. Tool permissions still
+    belong to the supplied ADK/MCP executors, not to model instructions.
+    """
+    settings: dict[str, Any] = {
+        "tool_output_token_limit": config.tool_output_token_limit,
+    }
+    if config.native_tools_enabled:
+        return settings
+    disabled = (
+        "shell_tool",
+        "unified_exec",
+        "apply_patch_freeform",
+        "apps",
+        "plugins",
+        "browser_use",
+        "browser_use_external",
+        "computer_use",
+        "image_generation",
+        "view_image",
+        "multi_agent",
+        "multi_agent_mode",
+        "multi_agent_v2",
+        "collab",
+        "collaboration_modes",
+        "code_mode",
+        "code_mode_host",
+        "code_mode_only",
+        "js_repl",
+        "js_repl_tools_only",
+        "tool_search",
+        "tool_suggest",
+        "shell_snapshot",
+        "memories",
+        "memory_tool",
+        "skill_search",
+        "hooks",
+        "codex_hooks",
+        "remote_control",
+        "default_mode_request_user_input",
+        "goals",
+    )
+    settings.update(
+        web_search="disabled",
+        features={**dict.fromkeys(disabled, False), "skip_host_skill_discovery": True},
+        tools={"experimental_request_user_input": {"enabled": False}},
+    )
+    return settings
+
+
 def _host(api_base: str) -> str:
     """Lower-cased host of ``api_base`` (port and path dropped), or ``""``."""
     value = (api_base or "").strip()

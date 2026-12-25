@@ -124,7 +124,7 @@ def _explicitly_set(name: str) -> Callable[[Any, frozenset[str]], bool]:
     return _predicate
 
 
-def _dropped_generate_content_fields(agent: Any) -> list[str]:
+def _dropped_generate_content_fields(agent: Any, *, codex: bool = False) -> list[str]:
     """Return ``generate_content_config`` fields no external runtime forwards.
 
     Only ``system_instruction`` survives the bridge into an external harness;
@@ -137,7 +137,12 @@ def _dropped_generate_content_fields(agent: Any) -> list[str]:
     fields = getattr(config, "model_fields_set", None)
     if not fields:
         return []
-    return sorted(set(fields) - {"system_instruction"})
+    supported = {"system_instruction"}
+    if codex:
+        from veadk.runtime.codex.sampling import SAMPLING_FIELDS
+
+        supported.update(SAMPLING_FIELDS)
+    return sorted(set(fields) - supported)
 
 
 def _model_name_fallbacks(agent: Any) -> list[str]:
@@ -201,6 +206,22 @@ SUPPORT_RULES: tuple[SupportRule, ...] = (
             f"{', '.join(_dropped_generate_content_fields(agent))} would be "
             "silently dropped. Remove them, or use runtime='adk'."
         ),
+        applies_to=ALL_RUNTIMES - {"codex"},
+    ),
+    SupportRule(
+        field="generate_content_config",
+        policy="error",
+        predicate=lambda agent, _explicit: bool(
+            _dropped_generate_content_fields(agent, codex=True)
+        ),
+        message=lambda agent, rt: (
+            f"{rt} runtime forwards generate_content_config system_instruction and "
+            "sampling (max_output_tokens, temperature, top_p, presence_penalty, "
+            "frequency_penalty); "
+            f"{', '.join(_dropped_generate_content_fields(agent, codex=True))} would be "
+            "silently dropped. Remove them, or use runtime='adk'."
+        ),
+        applies_to=frozenset({"codex"}),
     ),
     SupportRule(
         field="output_schema",

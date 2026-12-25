@@ -122,7 +122,11 @@ def test_real_multi_turn_tool_workload(scenario, pool_size, tmp_path):
         ["warm"] * 2 if pool_size else ["resumed"] * 2
     )
     if pool_size:
-        assert all(r["developer_messages"] == 1 for r in rows)
+        # The native client may add its own developer block. The application
+        # instruction must occur exactly once, and warm reuse must not append
+        # additional developer blocks each turn.
+        assert all(r["business_instruction_copies"] == 1 for r in rows)
+        assert len({r["developer_messages"] for r in rows}) == 1
     assert all(r["reset_warnings"] == 0 for r in rows)
     requests = 3 if scenario == "serial" else 2
     assert all(r["model_requests"] == requests for r in rows)

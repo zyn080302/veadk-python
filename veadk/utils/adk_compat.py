@@ -47,6 +47,30 @@ def should_use_async_db_drivers() -> bool:
     return is_adk_gte("1.19.0")
 
 
+def remaining_llm_calls(ctx: Any) -> int | None:
+    """Read the shared invocation allowance without resetting or replacing it.
+
+    ADK exposes charging publicly but no remaining-allowance accessor. The
+    private layout below is verified with the frozen ADK 2.7.1 artifact; keep
+    this compatibility dependency here and reject unsupported finite counters.
+    ADK treats a missing config or nonpositive limit as unlimited. Callers must
+    still charge every physical request through ``increment_llm_call_count``.
+    """
+    config = getattr(ctx, "run_config", None)
+    if config is None:
+        return None
+    limit = getattr(config, "max_llm_calls", None)
+    if type(limit) is not int:
+        raise RuntimeError("Unsupported ADK model-call limit")
+    if limit <= 0:
+        return None
+    manager = getattr(ctx, "_invocation_cost_manager", None)
+    used = getattr(manager, "_number_of_llm_calls", None)
+    if type(used) is not int or used < 0:
+        raise RuntimeError("Unsupported ADK shared model-call counter")
+    return max(0, limit - used)
+
+
 @lru_cache(maxsize=32)
 def llm_request_has_field(field_name: str) -> bool:
     """Check whether ``google.adk.models.LlmRequest`` contains a model field."""

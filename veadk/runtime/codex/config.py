@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from veadk.utils.logger import get_logger
 
@@ -63,6 +64,37 @@ class CodexRuntimeConfig(BaseModel):
     network access outside ``sandbox="workspace_write"``.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
+    provider_factory: Callable[..., Any] | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Trusted invocation-scoped provider context; programmatic only.",
+    )
+    compact_prompt: str | None = Field(default=None, max_length=65536)
+
+    @model_validator(mode="after")
+    def validate_provider_factory(self):
+        if self.provider_factory is not None and self.model_transport != "direct":
+            raise ValueError("Provider factory requires direct model transport")
+        return self
+
+    native_tools_enabled: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Expose Codex's native execution tools. Set False for a controlled "
+            "Agent whose only executable capabilities are its supplied ADK/MCP "
+            "tools. Disables shell, patch, browser, code and delegation tools."
+        ),
+    )
+    tool_output_token_limit: int = Field(
+        default=65536,
+        strict=True,
+        gt=0,
+        description="Finite native context budget per tool output; not a completeness guarantee.",
+    )
     approval_mode: Literal["deny_all", "auto_review"] = Field(
         default="deny_all",
         description=(
@@ -117,6 +149,42 @@ class CodexRuntimeConfig(BaseModel):
             "bound."
         ),
     )
+    delivery_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "One independent finite window shared by after-model and "
+            "model-error callbacks, including delivery after investigation "
+            "failure. Does not restart investigation, reset the window, or "
+            "retry review. Callbacks must cooperate with cancellation; Runner "
+            "persistence and cleanup retain their own lifecycle bounds."
+        ),
+    )
+    deadline_unix_ms: int | None = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        description=(
+            "Trusted caller's absolute investigation deadline, preserved across "
+            "tool-result continuations. Only tightens turn_timeout_seconds. "
+            "The delivery window ends no later than this deadline plus "
+            "delivery_timeout_seconds; an expired deadline never starts tools."
+        ),
+    )
+    finalization_reserve_seconds: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Time reserved inside turn_timeout_seconds for tool-free finalization. "
+            "Requires explicit direct transport, disabled native tools and a "
+            "finite larger turn timeout. Zero preserves existing behavior. "
+            "When enabled, the last shared model call and requests after the "
+            "tool quota are answer-only; new tool execution is refused. "
+            "Does not reset model-call quotas or replace application review."
+        ),
+    )
     auto_compact_token_limit: int | None = Field(
         default=None,
         gt=0,
@@ -156,6 +224,26 @@ class CodexRuntimeConfig(BaseModel):
         if not value:
             return None
         return str(Path(value).expanduser().resolve())
+
+    @model_validator(mode="after")
+    def _check_finalization_reserve(self) -> "CodexRuntimeConfig":
+        if self.finalization_reserve_seconds:
+            if self.native_tools_enabled or self.model_transport != "direct":
+                raise ValueError(
+                    "finalization_reserve_seconds requires model_transport='direct' "
+                    "and native_tools_enabled=False"
+                )
+            timeout = self.turn_timeout_seconds
+            if (
+                timeout is None
+                or not math.isfinite(timeout)
+                or self.finalization_reserve_seconds >= timeout
+            ):
+                raise ValueError(
+                    "finalization_reserve_seconds must be smaller than a finite "
+                    "turn_timeout_seconds"
+                )
+        return self
 
     @model_validator(mode="after")
     def _check_sandbox_network_consistency(self) -> "CodexRuntimeConfig":
@@ -230,7 +318,13 @@ class CodexRuntimeConfig(BaseModel):
                 "on",
             }
         return (
-            cls.model_validate({**config.model_dump(), **updates})
+            cls.model_validate(
+                {
+                    **config.model_dump(),
+                    "provider_factory": config.provider_factory,
+                    **updates,
+                }
+            )
             if updates
             else config
         )

@@ -111,6 +111,52 @@ def _guarded_call(rpc_id: int, turn_id: str = "turn-1") -> dict:
 
 
 @pytest.mark.asyncio
+async def test_query_deadline_rejects_late_call_before_executor(bridge):
+    seen = []
+
+    async def execute(args, call_id):
+        seen.append(call_id)
+        return '{"status":"completed","cpu":95}'
+
+    token = bridge.register_turn([_ECHO_SPEC], {"echo": execute})
+    turn = bridge._lookup(token)
+    turn.query_deadline = asyncio.get_running_loop().time() - 1
+    async with _session(bridge.url, token) as session:
+        result = await session.call_tool("echo", {"text": "late query"})
+    assert result.isError
+    assert "not executed" in result.content[0].text
+    assert seen == [] and turn.state.calls == 0
+    assert not turn.state.errors and not turn.state.interrupts
+
+
+@pytest.mark.asyncio
+async def test_query_deadline_cancels_inflight_query_without_claiming_empty_data(
+    bridge,
+):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def execute(args, call_id):
+        started.set()
+        try:
+            await asyncio.sleep(0.5)
+            return '{"status":"completed","cpu":95}'
+        finally:
+            cancelled.set()
+
+    token = bridge.register_turn([_ECHO_SPEC], {"echo": execute})
+    turn = bridge._lookup(token)
+    async with _session(bridge.url, token) as session:
+        turn.query_deadline = asyncio.get_running_loop().time() + 0.15
+        result = await session.call_tool("echo", {"text": "slow query"})
+    assert started.is_set() and cancelled.is_set()
+    assert result.isError
+    assert "unknown" in result.content[0].text
+    assert turn.state.calls == 1
+    assert not turn.state.interrupts
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case", ["old_turn", "missing", "wrong_thread", "inconsistent"]
 )

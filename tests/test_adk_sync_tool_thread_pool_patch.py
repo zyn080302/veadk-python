@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -314,12 +315,19 @@ async def test_runner_preserves_thread_pool_config_and_run_code_isolation(
 ) -> None:
     windows: dict[str, tuple[float, float]] = {}
     session_ids: dict[str, str] = {}
+    rendezvous = threading.Barrier(2, timeout=5) if overlap else None
 
     def invoke(**kwargs):
         label = kwargs["code"]
         started = time.perf_counter()
         session_ids[label] = kwargs["tool_user_session_id"]
-        time.sleep(0.1)
+        if rendezvous is not None:
+            # Require both real worker calls to be active, independent of how
+            # long a loaded test host takes to schedule the second call. A
+            # broken or serial executor still fails the finite rendezvous.
+            rendezvous.wait()
+        else:
+            time.sleep(0.1)
         windows[label] = (started, time.perf_counter())
         return {"Result": {"Result": label}}
 

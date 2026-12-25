@@ -126,12 +126,33 @@ class _FakeShim:
         return None
 
 
-class _EmptyStream:
+class _CompletedStream:
+    def __init__(self):
+        self.completed = False
+
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        raise StopAsyncIteration
+        if self.completed:
+            raise StopAsyncIteration
+        self.completed = True
+        from openai_codex.generated.v2_all import TurnCompletedNotification
+
+        return SimpleNamespace(
+            method="turn/completed",
+            payload=TurnCompletedNotification.model_validate(
+                {
+                    "threadId": "thread-1",
+                    "turn": {
+                        "id": "turn-1",
+                        "items": [],
+                        "status": "completed",
+                        "error": None,
+                    },
+                }
+            ),
+        )
 
     async def aclose(self):
         return None
@@ -141,7 +162,7 @@ class _FakeTurn:
     id = "turn-1"
 
     def stream(self):
-        return _EmptyStream()
+        return _CompletedStream()
 
     async def interrupt(self):
         return None
@@ -253,16 +274,19 @@ async def test_runtime_passes_isolated_config_and_safe_sdk_controls(
     finally:
         runtime_logger.removeHandler(caplog.handler)
 
-    # An empty Codex stream still yields exactly one event: the merged
-    # per-turn response. After-model callbacks have to run on every turn, and
-    # when nothing durable was emitted there is no tool event to fold the
-    # `state_delta`/`usage_metadata` bookkeeping onto and nothing for a
-    # contentless event to clobber -- so the runtime emits it rather than
-    # dropping it (the final `else` in `CodexRuntime.run_async`'s merge).
-    assert len(events) == 1, events
-    assert events[0].content is None
-    assert events[0].author == "agent"
-    assert events[0].invocation_id == "inv-sdk"
+    # A successful empty turn emits a partial terminal marker plus one durable
+    # bookkeeping event. The marker must not replace the persisted response.
+    assert len(events) == 2, events
+    terminal, response = events
+    assert terminal.partial is True
+    assert terminal.turn_complete is True
+    assert terminal.content is None
+    assert terminal.custom_metadata["codex_event_type"] == "turn_complete"
+    assert terminal.custom_metadata["status"] == "completed"
+    assert not response.partial
+    assert response.content is None
+    assert all(event.author == "agent" for event in events)
+    assert all(event.invocation_id == "inv-sdk" for event in events)
     assert shim.registered[0]["invocation_id"] == "inv-sdk"
     assert shim.unregistered == ["opaque-turn-token"]
     sdk_config = _FakeAsyncCodex.calls["config"]

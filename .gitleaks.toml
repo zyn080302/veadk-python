@@ -21,6 +21,16 @@ id = "token-transformer-id-pattern"
 description = "Tokenizer/Transformer/Token ID patterns"
 regex = '''(tokenizer|transformer|token_id|tokenid|attention_head).{0,20}'''
 
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^veadk/runtime/base_runtime\\.py$"]
+regexes = [
+  "^(?:\\r?\\n)?            from google\\.genai import _transformers$",
+  "^(?:\\r?\\n)?            static_content = _transformers\\.t_content\\(static_instruction\\)$",
+]
+
 [[rules]]
 id = "aws-style-key-pattern"
 description = "AWS-style key pattern"
@@ -45,6 +55,15 @@ regex = '''([^*<\s|:>]{0,7})(app_id|appid)([^]()!<>;/@&,]{0,10}[(=:]\s{0,6}["']{
 id = "byted-org-domains"
 description = "byted.org domains"
 regex = '''.{0,15}\.?byted.org.{0,20}'''
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^veadk/a2a/registry_client\\.py$"]
+regexes = [
+  "^(?:\\r?\\n)?DEFAULT_ENDPOINT = \"http://volcengineapi\\.byted\\.org/\"$",
+]
 
 [[rules]]
 id = "bytedance-net-domains"
@@ -76,6 +95,132 @@ regex = '''os\.environ\[".*?KEY"\]\s*=\s*".+"'''
 id = "hardcoded-api-key-token-secret"
 description = "Hardcoded API key, token, secret, password, or credential assignment"
 regex = '''(?i)\b(api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|password|credential)\b["'\s:=]{0,16}["'][A-Za-z0-9_./+=:@%-]{16,}["']'''
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/inbound\\.en\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?CLIENT_SECRET=\"FILL_IN_YOUR_SECRET\"$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/inbound\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?CLIENT_SECRET=\"FILL_IN_YOUR_SECRET\"$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/knowledgebase/overview\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?        \"api_key\": \"your-openviking-api-key\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/knowledgebase/overview\\.en\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?        \"api_key\": \"your-openviking-api-key\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/tools/builtin-mcp\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?    api_key=\"your-api-key-here\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^docs/content/docs/framework/tools/builtin-mcp\\.en\\.mdx$"]
+regexes = [
+  "^(?:\\r?\\n)?    api_key=\"your-api-key-here\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^examples/13_openviking/README\\.zh\\.md$"]
+regexes = [
+  "^(?:\\r?\\n)?        \"api_key\": \"your-openviking-api-key\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^examples/13_openviking/README\\.md$"]
+regexes = [
+  "^(?:\\r?\\n)?        \"api_key\": \"your-openviking-api-key\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^frontend/src/automations/githubFields\\.ts$"]
+regexes = [
+  "^(?:\\r?\\n)?      accessKey: \"BYTEPLUS_ACCESS_KEY\",$",
+  "^(?:\\r?\\n)?      secretKey: \"BYTEPLUS_SECRET_KEY\",$",
+  "^(?:\\r?\\n)?      sessionToken: \"BYTEPLUS_SESSION_TOKEN\",$",
+  "^(?:\\r?\\n)?    accessKey: \"VOLCENGINE_ACCESS_KEY\",$",
+  "^(?:\\r?\\n)?    secretKey: \"VOLCENGINE_SECRET_KEY\",$",
+  "^(?:\\r?\\n)?    sessionToken: \"VOLCENGINE_SESSION_TOKEN\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^veadk/auth/middleware/oauth2_auth\\.py$"]
+regexes = [
+  "^(?:\\r?\\n)?            client_secret=\"your-client-secret\",$",
+  "^(?:\\r?\\n)?            client_secret=\"your-client-secret\",$",
+]
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^veadk/cloud/harness_app/env_mapping\\.py$"]
+regexes = [
+  "^(?:\\r?\\n)?        \"api_key\": \"TOOL_MCP_ROUTER_API_KEY\",$",
+  "^(?:\\r?\\n)?        \"apikey\": \"TOOL_MCP_ROUTER_API_KEY\",$",
+  "^(?:\\r?\\n)?        \"access_key\": \"VOLCENGINE_ACCESS_KEY\",$",
+  "^(?:\\r?\\n)?        \"secret_key\": \"VOLCENGINE_SECRET_KEY\",$",
+  "^(?:\\r?\\n)?        \"password\": \"DATABASE_REDIS_PASSWORD\",$",
+  "^(?:\\r?\\n)?        \"password\": \"DATABASE_OPENSEARCH_PASSWORD\",$",
+  "^(?:\\r?\\n)?        \"password\": \"DATABASE_MYSQL_PASSWORD\",$",
+  "^(?:\\r?\\n)?        \"password\": \"DATABASE_POSTGRESQL_PASSWORD\",$",
+  "^(?:\\r?\\n)?        \"api_key\": \"DATABASE_MEM0_API_KEY\",$",
+]
+
+[[rules]]
+id = "generic-api-key"
+# Inherit the complete default rule; add one reviewed documentation exception.
+
+[[rules.allowlists]]
+description = "Reviewed non-credential source literals; both exact path and whole line must match."
+condition = "AND"
+regexTarget = "line"
+paths = ["^veadk/utils/auth\\.py$"]
+regexes = [
+  "^(?:\\r?\\n)?            token=\"sk-1234567890\",$",
+]
 
 [allowlist]
 # veadk/webui is the built (minified) web UI bundle — generated output reviewed

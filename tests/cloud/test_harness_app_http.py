@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import sys
 import types
 import uuid
 from pathlib import Path
@@ -20,6 +21,35 @@ from pathlib import Path
 import pytest
 from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def isolated_default_harness():
+    """Build this module's env-based app without reusing another test's app."""
+    names = ("veadk.cloud.harness_app.app", "veadk.cloud.harness_app.agent")
+    missing = object()
+    modules = {name: sys.modules.pop(name, missing) for name in names}
+    package = importlib.import_module("veadk.cloud.harness_app")
+    attributes = {
+        name.rsplit(".", 1)[1]: getattr(package, name.rsplit(".", 1)[1], missing)
+        for name in names
+    }
+    for name in attributes:
+        if hasattr(package, name):
+            delattr(package, name)
+    try:
+        yield
+    finally:
+        for name, module in modules.items():
+            sys.modules.pop(name, None)
+            if module is not missing:
+                sys.modules[name] = module
+        for name, value in attributes.items():
+            if value is missing:
+                if hasattr(package, name):
+                    delattr(package, name)
+            else:
+                setattr(package, name, value)
 
 
 def _first_run_sse_endpoint(harness_module):
@@ -535,6 +565,9 @@ def test_run_sse_without_harness_or_session_config_delegates_to_adk(monkeypatch)
     monkeypatch.setenv("HARNESS_NAME", "test-harness")
 
     harness_module = importlib.import_module("veadk.cloud.harness_app.app")
+    # The no-budget constructor path still delegates; a configured app limit
+    # must instead reach RunConfig (covered by native quota/history tests).
+    monkeypatch.setattr(harness_module.harness_app, "max_llm_calls", None)
     endpoint = _first_run_sse_endpoint(harness_module)
     adk_run_sse_cell = _closure_cell(endpoint, "adk_run_sse")
     original_adk_run_sse = adk_run_sse_cell.cell_contents
