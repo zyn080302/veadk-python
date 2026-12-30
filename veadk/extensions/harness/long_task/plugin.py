@@ -455,6 +455,8 @@ class LongTaskPlugin(BasePlugin):
             if error.code == self.core.ErrorCode.NOT_FOUND:
                 return None
             raise
+        if recovery.continuation == "stopped":
+            return None
         session = await session_service.get_session(
             app_name=app_name, user_id=user_id, session_id=session_id
         )
@@ -477,6 +479,29 @@ class LongTaskPlugin(BasePlugin):
                     ),
                 )
         return recovery
+
+    def forget_session(self, *, app_name, user_id, session_id):
+        """Durably stop recovery before the trusted host deletes native history.
+
+        This retains the task audit records and does not erase materials. The
+        host must authenticate and serialize deletion with restoration/runs.
+        """
+        identity = self._identity(user_id)
+        try:
+            task = self._task(identity, app_name, session_id)
+        except self.core.ContractError as error:
+            if error.code == self.core.ErrorCode.NOT_FOUND:
+                return False
+            raise
+        if not task.cancel_requested:
+            self.store.cancel(
+                identity,
+                task.task_id,
+                command_id="forget-" + _fingerprint([task.task_id]),
+                execution_epoch=task.execution_epoch,
+                control_revision=task.control_revision,
+            )
+        return True
 
     def receipts(self, *, user_id, app_name, session_id):
         identity = self._identity(user_id)

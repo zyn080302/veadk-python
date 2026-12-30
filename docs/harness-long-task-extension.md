@@ -101,12 +101,43 @@ recovery = await extension.restore_session(
 )
 ```
 
-Absent durable material returns `None`. When material exists and the native
-session is missing, the API creates it with the same ID and app/user identity,
+Absent durable material or a stopped task returns `None` without creating or
+appending native events. When material exists and the native session is missing,
+the API creates it with the same ID and app/user identity,
 then appends separate historical-data events. Task budget, deadline, cancellation
 and pending side effects remain authoritative in the task store. This restores
 explicit permitted text, not a serialization of the full framework/tool runtime.
 Attachments, credentials and tool implementation state are not reconstructed.
+
+Hosts that read a session before invoking Runner must also perform this lookup
+before returning a missing-session error. Pass the underlying native service to
+avoid recursively calling a recovery wrapper. Restoration is not authorization:
+authenticate the user and enforce app/session ownership before either API.
+
+Before deleting native history, persist the stop using the same trusted identity:
+
+```python
+extension.forget_session(
+    app_name="my_app",
+    user_id=authenticated_user_id,
+    session_id=original_session_id,
+)
+await session_service.delete_session(
+    app_name="my_app",
+    user_id=authenticated_user_id,
+    session_id=original_session_id,
+)
+```
+
+The synchronous method returns `True` for a matching task (including an already
+stopped task), or `False` when disabled or no matching task exists. Storage and
+concurrency errors propagate: do not delete native history if the stop failed.
+The host must serialize restore/delete/active runs for the same identity across
+its instances. The stop survives a new Extension and prevents that task from
+sending again even if native history is recreated. It does not erase audit or
+material records, reset budgets, undo side effects, or stop an uncooperative
+remote sender. It applies to the configured `task_key`; rotating that trusted key
+creates a distinct task and is not a deletion bypass available to clients.
 
 The `material_filter(text, role)` host callback can redact or reject persistence
 by returning `None`. Private thought parts and tool bodies are never saved by

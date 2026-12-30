@@ -74,9 +74,36 @@ recovery = await extension.restore_session(
 )
 ```
 
-无持久材料返回 None；有材料且原生会话缺失时，按相同 app/user/session 创建
+无持久材料或根任务已停止时返回 None，不创建会话、不追加原生事件。
+有材料且原生会话缺失时，按相同 app/user/session 创建
 会话，逐条恢复显式许可的历史数据。预算、截止、取消、未决副作用仍以根任务
 账本为准。这不是序列化整个框架；附件、工具运行对象、凭据不能据此重建。
+
+若宿主在 Runner 前先 GET 会话，也须在返回缺失错误前执行该恢复。传入底层
+原生 SessionService，避免递归调用恢复装饰器。恢复不是鉴权；宿主必须先验证
+当前用户及 app/session 归属，不能直接信任请求或模型传入的身份。
+
+删除原生历史前，先以相同可信身份持久停止恢复：
+
+```python
+extension.forget_session(
+    app_name="my_app",
+    user_id=authenticated_user_id,
+    session_id=original_session_id,
+)
+await session_service.delete_session(
+    app_name="my_app",
+    user_id=authenticated_user_id,
+    session_id=original_session_id,
+)
+```
+
+该同步接口在任务存在（含已经停止）时返回 True，未启用或同身份任务不存在时
+返回 False。存储、并发冲突继续抛出；停止失败时不能删除原生历史。宿主必须
+跨实例串行化同身份的恢复、删除和活跃执行。停止状态在 Extension 重建后仍有效，
+即使人为重建原生会话也不能重新发送。该接口不擦除审计/材料，不重置预算、不
+撤销已发生副作用，也不能证明不合作的远端发送器已退出。作用域包含配置中的
+task_key；更换该可信值表示独立新任务，不能作为客户端绕过删除的入口。
 
 `material_filter(text, role)` 返回 None 可拒绝保存，或返回脱敏文字。插件不保存
 thought 和工具正文；默认还保守拒绝常见凭据赋值和私钥标记。这不是通用密钥清洗

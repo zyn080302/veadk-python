@@ -278,6 +278,121 @@ async def test_cancel_stays_cancelled(tmp_path, provider):
     assert len(provider["requests"]) == 1
     ext.close()
 
+    fresh = extension(tmp_path)
+    sessions = InMemorySessionService()
+    assert (
+        await fresh.restore_session(
+            sessions, app_name="test_app", user_id="user", session_id="session"
+        )
+        is None
+    )
+    assert (
+        await sessions.get_session(
+            app_name="test_app", user_id="user", session_id="session"
+        )
+        is None
+    )
+    fresh.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_forget_session_is_durable_and_identity_scoped(
+    tmp_path, provider, monkeypatch, backend
+):
+    import os
+    import uuid
+
+    options = {}
+    if backend == "postgres":
+        dsn = os.environ.get("C1_E2E_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("Set C1_E2E_POSTGRES_DSN for actual PostgreSQL integration")
+        monkeypatch.setenv("C1_LONG_TASK_TEST_PG", dsn)
+        options = dict(
+            postgres_dsn_env="C1_LONG_TASK_TEST_PG",
+            postgres_schema="veadk_forget_" + uuid.uuid4().hex,
+        )
+    identity = dict(app_name="test_app", user_id="user", session_id="session")
+    provider["responses"] = [(200, [text_response("Original private artifact.")])]
+    ext = extension(tmp_path, **options)
+    runner = await runner_for(ext, provider)
+    await run(runner)
+    before = receipts(ext)[0]
+    task_before = ext.long_task_plugin._task(
+        ext.long_task_plugin._identity("user"), "test_app", "session"
+    )
+    for key, value in (
+        ("app_name", "other_app"),
+        ("user_id", "other_user"),
+        ("session_id", "other_session"),
+    ):
+        assert ext.forget_session(**{**identity, key: value}) is False
+    other_tenant = HarnessExtension(
+        enabled=False,
+        long_task=LongTaskConfig(
+            enabled=True,
+            tenant_id="other-tenant",
+            sqlite_path=str(tmp_path / "tasks.sqlite3"),
+            **options,
+        ),
+    )
+    assert other_tenant.forget_session(**identity) is False
+    other_tenant.close()
+    assert ext.forget_session(**identity) is True
+    assert ext.forget_session(**identity) is True
+    cancelled = ext.long_task_plugin._task(
+        ext.long_task_plugin._identity("user"), "test_app", "session"
+    )
+    assert cancelled.cancel_requested
+    assert cancelled.spec == task_before.spec
+    assert cancelled.used == task_before.used
+    assert cancelled.execution_epoch == task_before.execution_epoch
+    assert cancelled.control_revision == task_before.control_revision + 1
+    assert receipts(ext)[0] == before
+    # The host owns native deletion; persist the stop before removing it.
+    assert await runner.session_service.get_session(**identity) is not None
+    await runner.session_service.delete_session(**identity)
+    ext.close()
+
+    fresh = extension(tmp_path, **options)
+    native = InMemorySessionService()
+    assert await fresh.restore_session(native, **identity) is None
+    assert await native.get_session(**identity) is None
+    # Even an explicitly recreated native ID cannot reset the durable task.
+    with pytest.raises(Exception, match="task_stopped"):
+        await run(await runner_for(fresh, provider, sessions=native))
+    assert len(provider["requests"]) == 1
+    fresh.close()
+
+
+@pytest.mark.asyncio
+async def test_forget_storage_error_does_not_acknowledge_deletion(tmp_path, provider):
+    import sqlite3
+
+    identity = dict(app_name="test_app", user_id="user", session_id="session")
+    provider["responses"] = [(200, [text_response()])]
+    ext = extension(tmp_path)
+    runner = await runner_for(ext, provider)
+    await run(runner)
+    store = ext.long_task_plugin.store
+    store._db.set_authorizer(
+        lambda action, table, *_args: sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_UPDATE and table == "tasks"
+        else sqlite3.SQLITE_OK
+    )
+    try:
+        with pytest.raises(ext.long_task_plugin.core.ContractError) as error:
+            ext.forget_session(**identity)
+        assert error.value.code == ext.long_task_plugin.core.ErrorCode.STORAGE
+    finally:
+        store._db.set_authorizer(None)
+    assert await runner.session_service.get_session(**identity) is not None
+    recovered = await ext.restore_session(InMemorySessionService(), **identity)
+    assert recovered.continuation == "ready_for_host"
+    assert len(provider["requests"]) == 1
+    ext.close()
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -349,6 +464,9 @@ async def test_restore_scope_does_not_cross_user_or_app(tmp_path, provider):
 def test_defaults_and_invalid_configuration():
     assert not LongTaskConfig().enabled
     assert HarnessExtension(enabled=False).plugins() == []
+    assert not HarnessExtension(enabled=False).forget_session(
+        app_name="app", user_id="user", session_id="session"
+    )
     with pytest.raises(ValueError, match="tenant_id"):
         LongTaskConfig(enabled=True)
     with pytest.raises(ValueError):

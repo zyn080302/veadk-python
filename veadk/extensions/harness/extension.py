@@ -200,6 +200,14 @@ class HarnessExtension:
             session_service, app_name=app_name, user_id=user_id, session_id=session_id
         )
 
+    def forget_session(self, *, app_name, user_id, session_id) -> bool:
+        """Stop durable recovery before the trusted host deletes native history."""
+        if self.long_task_plugin is None:
+            return False
+        return self.long_task_plugin.forget_session(
+            app_name=app_name, user_id=user_id, session_id=session_id
+        )
+
     @property
     def sidecar_status(self) -> str:
         """Return ``ok``, ``degraded``, ``disabled``, or runtime status."""
