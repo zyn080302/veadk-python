@@ -17,6 +17,7 @@
 from typing import TYPE_CHECKING, Any
 
 from veadk.extensions.harness.extension import HarnessExtension, HarnessExtensionConfig
+from veadk.extensions.harness.long_task import LongTaskConfig
 from veadk.extensions.harness.modules.final_response_verifier import (
     FinalResponseVerifier,
     ResultVerifier,
@@ -100,6 +101,14 @@ _LEGACY_PLUGIN_EXPORTS = {"HarnessLongRunControlPlugin"}
 
 
 def __getattr__(name: str) -> Any:
+    if name == "LongTaskLiteLLMClient":
+        from veadk.extensions.harness.long_task.litellm import LongTaskLiteLLMClient
+
+        return LongTaskLiteLLMClient
+    if name == "LongTaskPlugin":
+        from veadk.extensions.harness.long_task.plugin import LongTaskPlugin
+
+        return LongTaskPlugin
     if name in _LEGACY_PLUGIN_EXPORTS:
         from importlib import import_module
 
@@ -131,6 +140,9 @@ __all__ = [
     "FinalResponseVerifier",
     "HarnessEvent",
     "HarnessExtension",
+    "LongTaskConfig",
+    "LongTaskPlugin",
+    "LongTaskLiteLLMClient",
     "HarnessExtensionConfig",
     "HarnessIntervention",
     "HarnessInvocationContextBuilder",

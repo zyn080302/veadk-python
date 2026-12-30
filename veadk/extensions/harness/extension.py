@@ -28,6 +28,7 @@ from veadk.extensions.harness.env import (
     harness_enabled_from_env,
 )
 from veadk.extensions.harness.schemas import HarnessBaseModel
+from veadk.extensions.harness.long_task.config import LongTaskConfig
 from veadk.extensions.harness.sidecar import (
     ManagedHarnessSidecar,
     normalize_sidecar_config,
@@ -84,7 +85,17 @@ class HarnessExtension:
         verifier_config: FinalResponseVerifierConfig | None = None,
         sidecar: bool | Mapping[str, Any] | Any | None = None,
         env: Mapping[str, str] | None = None,
+        long_task: LongTaskConfig | None = None,
+        long_task_store: Any | None = None,
     ) -> None:
+        self.long_task_config = long_task or LongTaskConfig()
+        self.long_task_plugin = None
+        if self.long_task_config.enabled:
+            from veadk.extensions.harness.long_task.plugin import LongTaskPlugin
+
+            self.long_task_plugin = LongTaskPlugin(
+                self.long_task_config, long_task_store
+            )
         normalized_sidecar = normalize_sidecar_config(sidecar)
         self.sidecar = ManagedHarnessSidecar(
             normalized_sidecar,
@@ -144,7 +155,7 @@ class HarnessExtension:
             env=values,
         )
 
-    def plugins(self) -> list[BasePlugin]:
+    def _legacy_plugins(self) -> list[BasePlugin]:
         """Build legacy plugins, or return none for managed Sidecar mode."""
 
         self.sidecar.start()
@@ -163,6 +174,42 @@ class HarnessExtension:
             context_config=self.context_config,
             compaction_config=self.compaction_config,
             verifier_config=self.verifier_config,
+        )
+
+    def plugins(self) -> list[BasePlugin]:
+        """Return legacy plugins and the explicitly enabled independent plugin."""
+        plugins = self._legacy_plugins()
+        if self.long_task_plugin is not None:
+            plugins = [
+                p for p in plugins if p.name != "harness_long_run_control_plugin"
+            ]
+            return [self.long_task_plugin, *plugins]
+        return plugins
+
+    def bind_agent(self, agent, *, model_candidates=None):
+        """Bind selected native LlmAgents before constructing a Workflow."""
+        if self.long_task_plugin is not None:
+            return self.long_task_plugin.bind_agent(
+                agent, model_candidates=model_candidates
+            )
+        if model_candidates is not None:
+            raise ValueError("Explicit model_candidates require enabled long-task mode")
+        return agent
+
+    async def restore_session(self, session_service, *, app_name, user_id, session_id):
+        """Restore historical data before native Runner rejects a missing session."""
+        if self.long_task_plugin is None:
+            return None
+        return await self.long_task_plugin.restore_session(
+            session_service, app_name=app_name, user_id=user_id, session_id=session_id
+        )
+
+    def forget_session(self, *, app_name, user_id, session_id) -> bool:
+        """Stop durable recovery before the trusted host deletes native history."""
+        if self.long_task_plugin is None:
+            return False
+        return self.long_task_plugin.forget_session(
+            app_name=app_name, user_id=user_id, session_id=session_id
         )
 
     @property
@@ -196,7 +243,11 @@ class HarnessExtension:
     def close(self) -> None:
         """Stop the managed Sidecar before the application process exits."""
 
-        self.sidecar.close()
+        try:
+            self.sidecar.close()
+        finally:
+            if self.long_task_plugin is not None:
+                self.long_task_plugin.close_store()
 
     def __enter__(self) -> Self:
         return self

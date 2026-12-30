@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-`veadk.extensions.harness` 提供两种互斥的接入模式。旧的进程内模式提供三个可复用能力：
+`veadk.extensions.harness` 提供两种互斥的旧能力接入模式。旧的进程内模式提供三个可复用能力：
 
 - 为每轮 Agent 调用准备上下文
 - 压缩大体积工具结果
@@ -13,8 +13,12 @@
 
 受管 Sidecar 模式采用另一条边界：全部 Harness 行为只在闭源 Sidecar Runtime 中执行。
 `HarnessExtension.from_env()` 仅负责启动 Runtime、应用模型/MCP 绑定和管理生命周期；该模式下
-`plugins()` 始终返回空列表，应用进程不会加载或挂载
-`veadk.extensions.harness.plugins` 的实现。两种模式不得混用。
+`plugins()` 不返回旧能力插件，应用进程不会加载或挂载
+`veadk.extensions.harness.plugins` 的实现。两种旧模式不得混用。
+
+可选的独立长任务扩展可与上述任一模式共存，通过单独安装的核心包和原生 ADK
+App 插件接入。参见[长任务安装、恢复与验证](../../../docs/harness-long-task-extension.zh.md)，
+了解显式配置、SQLite/PostgreSQL 持久化、重启恢复与绑定准确制品的专项门禁。
 
 ## 安装
 
