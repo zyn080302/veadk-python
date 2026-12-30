@@ -1,0 +1,232 @@
+---
+title: "Tracing"
+---
+
+Tracing records the **full chain** of an agent's execution and is the core of observability in enterprise-grade agent applications. It turns a request's complete flow—user input, model reasoning, tool calls, memory and knowledge-base access, response generation—into analyzable, traceable structured data, providing a basis for debugging, monitoring, and optimization.
+
+## Enabling Observability in VeADK
+
+To enable full-chain observability, attach an `OpentelemetryTracer` with one or more exporters to your agent. The example below uses the APMPlus exporter:
+
+<Tabs items={['Code', 'Required Environment Variables']}>
+  <Tab value="Code">
+    ```python title="examples/tracing/tracing_exporter.py"
+    import asyncio
+    from veadk import Agent, Runner
+    from veadk.tracing.telemetry.exporters.apmplus_exporter import APMPlusExporter
+    from veadk.tracing.telemetry.opentelemetry_tracer import OpentelemetryTracer
+
+    # Initialize the tracing exporter
+    exporters = [APMPlusExporter()]
+    tracer = OpentelemetryTracer(exporters=exporters)
+
+    # Define the agent and attach the tracer
+    agent = Agent(tracers=[tracer])
+
+    runner = Runner(agent=agent)
+    response = asyncio.run(runner.run(messages="hi!"))
+    print(response)
+    ```
+  </Tab>
+  <Tab value="Required Environment Variables">
+    Configure the exporter via environment variables:
+
+    - `OBSERVABILITY_OPENTELEMETRY_APMPLUS_API_KEY`: The API key of the APM service
+    - `OBSERVABILITY_OPENTELEMETRY_APMPLUS_ENDPOINT`: The endpoint of the APM service, e.g. `http://apmplus-cn-beijing.volces.com:4317`
+    - `OBSERVABILITY_OPENTELEMETRY_APMPLUS_SERVICE_NAME`: The service name for APM, e.g. `python_coder_agent`
+    - `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT`: Whether to collect Agent, LLM, and tool input/output content, default `true`
+
+    Or define them in `config.yaml`:
+
+    ```yaml title="config.yaml"
+    observability:
+      opentelemetry:
+        trace_content: true
+        apmplus:
+          endpoint: ...
+          api_key: ...
+          service_name: ...
+    ```
+  </Tab>
+</Tabs>
+
+Once enabled, the IDs of the related tracing data are printed in the logs:
+
+![TraceID illustration](/assets/images/observation/show_traceid.jpeg)
+
+For the full integration steps per platform, see [Observe on Volcengine](/en/docs/framework/ve-tracing).
+
+## Limit local retention
+
+The following settings ship with this fix and are unavailable in the published 1.1.14 release and earlier versions
+
+`OpentelemetryTracer` retains up to 1024 recent spans with an estimated data budget of 16 MiB by default. It evicts the oldest spans when either limit is reached. A span exceeding the byte limit is skipped locally and still passed to cloud exporters according to the existing configuration
+
+Set these environment variables before starting the application to adjust local retention:
+
+| Environment variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `OBSERVABILITY_OPENTELEMETRY_INMEMORY_ENABLED` | Boolean | `true` | Whether to retain local span history |
+| `OBSERVABILITY_OPENTELEMETRY_INMEMORY_MAX_SPANS` | Nonnegative integer | `1024` | Maximum retained span count; `0` disables retention |
+| `OBSERVABILITY_OPENTELEMETRY_INMEMORY_MAX_BYTES` | Nonnegative integer | `16777216` | Estimated data budget in bytes; `0` disables retention |
+
+For applications that only need cloud observability, set this variable in the terminal used to start the application:
+
+```bash
+export OBSERVABILITY_OPENTELEMETRY_INMEMORY_ENABLED=false
+```
+
+Disabling local retention preserves span annotations, trace IDs in logs, and configured cloud exports; `tracer.dump()` writes an empty array. With retention enabled, dumps contain only retained session history. If a span used to associate a trace with a session is evicted, that trace may also disappear from local dumps. Query your cloud observability platform for complete history
+
+Tracers using the same TracerProvider share these limits. Configuration takes effect when the cache is first created; restart the application or create a new provider after changing it. The byte budget estimates cached data and does not limit total process memory
+
+## Why Tracing
+
+With tracing in place, you can:
+
+- **Debug and locate problems**: Quickly pinpoint where logic errors, tool-call failures, or abnormal model output occur;
+- **Analyze performance**: Discover bottlenecks from per-module latency and optimize model-call and tool-execution strategies;
+- **Audit and comply**: Keep a complete record of requests, responses, and decisions;
+- **Coordinate multi-agent systems**: Analyze invocation relationships and data flow between agents in collaboration scenarios.
+
+## Tracing Data Structure
+
+Tracing data consists of a series of **spans**, each recording the name, IDs, start/end time, and attributes of one operation (such as calling the model or executing a tool). Below is an example of a single tool-call span:
+
+```json title="tracing.json"
+{
+  "name": "execute_tool get_city_weather",
+  "span_id": 15420762184471404328,
+  "trace_id": 195590910357197178730434145750344919939,
+  "start_time": 1762770336065962000,
+  "end_time": 1762770336066380000,
+  "attributes": {
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "get_city_weather",
+    "gen_ai.tool.input": "{\"name\": \"get_city_weather\"}",
+    "gen_ai.tool.output": "{\"response\": {\"result\": \"Sunny, 25°C\"}}",
+    "cozeloop.input": "{\"name\": \"get_city_weather\"}",
+    "cozeloop.output": "{\"response\": {\"result\": \"Sunny, 25°C\"}}"
+  },
+  "parent_span_id": 18301436667977577407
+}
+```
+
+See [Span Attributes](/en/docs/framework/span-attributes) for what each attribute means.
+
+In a multi-agent scenario, spans are linked through `parent_span_id`, showing the full chain of `coding_agent` dispatching to `python_coder`:
+
+```json title="tracing.json"
+[
+  {
+    "name": "execute_tool transfer_to_agent",
+    "span_id": 8839983747734433620,
+    "trace_id": 161011438572144016825706884868588853689,
+    "attributes": {
+      "agent.name": "coding_agent",
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "transfer_to_agent"
+    },
+    "parent_span_id": 5680387922600458423
+  },
+  {
+    "name": "call_llm",
+    "span_id": 6376035117066938110,
+    "trace_id": 161011438572144016825706884868588853689,
+    "attributes": {
+      "agent.name": "python_coder",
+      "gen_ai.request.model": "openai/doubao-seed-1-8-251228",
+      "gen_ai.request.type": "chat",
+      "gen_ai.span.kind": "llm",
+      "gen_ai.prompt.0.role": "user",
+      "gen_ai.prompt.0.content": "Please write a quicksort implementation in Python."
+    },
+    "parent_span_id": 11028930176666491606
+  },
+  {
+    "name": "invoke_agent python_coder",
+    "span_id": 11028930176666491606,
+    "trace_id": 161011438572144016825706884868588853689,
+    "attributes": {
+      "gen_ai.span.kind": "agent",
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.description": "Skilled at solving problems using the Python programming language.",
+      "gen_ai.system": "openai",
+      "agent.name": "python_coder"
+    },
+    "parent_span_id": 5680387922600458423
+  },
+  {
+    "name": "invoke_agent coding_agent",
+    "span_id": 987150150265236585,
+    "trace_id": 161011438572144016825706884868588853689,
+    "attributes": {
+      "gen_ai.span.kind": "agent",
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.description": "Can invoke a suitable agent to solve user problems.",
+      "gen_ai.system": "openai",
+      "agent.name": "coding_agent"
+    },
+    "parent_span_id": 11431457420615823859
+  },
+  {
+    "name": "invocation",
+    "span_id": 11431457420615823859,
+    "trace_id": 161011438572144016825706884868588853689,
+    "attributes": {
+      "gen_ai.operation.name": "chain",
+      "gen_ai.span.kind": "workflow",
+      "gen_ai.system": "openai",
+      "agent.name": "python_coder"
+    },
+    "parent_span_id": null
+  }
+]
+```
+
+<Callout type="info" title="OpenTelemetry Compatibility">
+  VeADK's field naming follows the OpenTelemetry generative-AI conventions, so you can import tracing data directly into any OpenTelemetry-compatible system for analysis and visualization.
+</Callout>
+
+
+## Request spans and streaming TTFT
+
+VeADK uses native OpenTelemetry span start/end times to describe execution boundaries. VeADK AgentKit/Harness HTTP applications create an `http_request` server span at ASGI ingress, before body parsing, and end it when the application finishes. Direct VeADK Runner execution creates a `runner_request` span; a Runner invoked inside the HTTP request reuses that request scope. These boundaries exclude client/network/gateway delays before the application receives the request.
+
+Each LiteLLM Chat or Ark Responses SDK request creates a `model_request` client span under the owning model span. Its native start time is the same local SDK-request timestamp used to calculate TTFT; it is not provider inference start. VeADK-issued retries/fallbacks create separate spans. Hidden provider/LiteLLM retries remain within the observed SDK call.
+
+| Attribute | Type / meaning |
+| --- | --- |
+| `gen_ai.span.kind` | `llm` on an SDK request span. |
+| `gen_ai.request.model` | Actual requested model. |
+| `gen_ai.request.stream` | Boolean actual SDK streaming mode, independent of HTTP SSE or Runner configuration. |
+| `gen_ai.chat_completions.streaming_time_to_first_token` | Floating-point seconds from SDK request start to its first generated delta. |
+
+The first nonempty text, reasoning, or tool-call delta records TTFT once. Metadata, empty deltas, usage, heartbeats, and completion-only aggregates do not count. Non-streaming, no-output, or uninstrumented paths omit TTFT; unknown SDK mode is not inferred from Runner configuration. One chunk can contain multiple tokens, so this is an SDK-observed duration, not a provider-side per-token timestamp.
+
+The same value is recorded once in the `gen_ai.chat_completions.streaming_time_to_first_token` Histogram, unit `s`, using the existing global MeterProvider. Dimensions are `gen_ai.request.model` and `gen_ai.operation.name=chat`. Metrics do not depend on token usage or trace sampling; export requires a configured metrics pipeline. Negative wall-clock intervals are omitted with a diagnostic; genuine measured zero is valid.
+
+Failed model requests set native Span Status to `ERROR` and `error.type` to `llm_error`, `timeout`, or `cancelled`. Request spans use `request_error`, `timeout`, or `cancelled`; HTTP 5xx responses use `http_error`. Explicit generator closure is not an error. Already observed TTFT survives interruption, and exception text is not added by this instrumentation.
+
+The instrumentation does not export custom `veadk.request.*` or `veadk.model.*` attributes or a custom first-token event. Start and first-output values remain internal calculation state. This replaces the previous custom timing fields without compatibility aliases. Client-render timing remains outside this feature.
+
+## Streaming TPOT
+
+A successful SDK stream adds floating-point seconds in `gen_ai.chat_completions.streaming_time_per_output_token` to `model_request` and records one sample in the same-name Histogram (unit `s`). Dimensions remain `gen_ai.request.model` and `gen_ai.operation.name=chat`. The value is not copied to parent spans, and metrics do not depend on trace sampling.
+
+`TPOT = receipt interval from the first to the last effective output delta / (total output tokens - 1)`.
+
+The interval uses a monotonic clock and excludes waiting before the first output, trailing usage packets, and connection cleanup. Network, SDK scheduling, and consumer delays between the first and last deltas remain included. This is an SDK-receipt approximation, not pure server decoding time. A delta may contain several tokens; neither chunk counts nor character counts are valid denominators.
+
+| Scenario | Behavior |
+| --- | --- |
+| Fully consumed stream, successful cleanup, single candidate, at least two effective deltas, and a valid integer output-token total greater than 1 | Record once; a genuinely measured zero is valid. |
+| LiteLLM `openai` provider path | Read upstream usage and finish reason retained by the SDK, excluding LiteLLM-synthesized usage or `stop`. Use the final cumulative `completion_tokens`; do not sum usage packets. |
+| Ark Responses | Read `usage.output_tokens` from `response.completed`; nonempty text, full reasoning, or tool-argument deltas provide timing. |
+| Non-streaming, no output, a single delta, missing or invalid usage | Omit TPOT without substituting zero or total response duration. |
+| Error, timeout, cancellation, explicit close, truncation, filtering, or missing normal terminal state | Omit TPOT; retain any previously recorded TTFT. |
+| Multiple candidates, cached response replay, unknown provider/SDK wrapper, or mismatched token scope | Omit TPOT. Hidden reasoning, reasoning summaries, and audio output must not be combined with a visible-text interval. |
+
+Chat output totals already include reasoning tokens; do not add the reasoning breakdown again. Include those counts only when full reasoning deltas were observed. Ark's `response.reasoning_summary_text.delta` represents a summary, so TPOT for such requests is currently omitted. Generating tool-call arguments belongs to the SDK request; subsequent Agent tool execution does not.
+
+Concurrent requests and VeADK retries are measured separately; hidden SDK retries remain within the observed call. Histogram `sum / count` is a per-request mean TPOT, not a token-weighted mean. Failures in the new collection or export path do not change model output or existing exception propagation. Reading LiteLLM upstream metadata depends on SDK internals protected by contract tests; incompatible structures omit TPOT.

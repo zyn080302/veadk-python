@@ -16,16 +16,17 @@ import asyncio
 import json
 import os
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
 import requests
 from pydantic import Field
 from typing_extensions import override
-from volcengine.viking_knowledgebase import VikingKnowledgeBaseService
 from volcengine.auth.SignerV4 import SignerV4
 from volcengine.base.Request import Request
 from volcengine.Credentials import Credentials
+from volcengine.viking_knowledgebase import VikingKnowledgeBaseService as _VikingSDK
 
 import veadk.config  # noqa E401
 from veadk.auth.veauth.utils import (
@@ -33,14 +34,86 @@ from veadk.auth.veauth.utils import (
     get_credential_from_vefaas_iam,
 )
 from veadk.configs.database_configs import NormalTOSConfig, TOSConfig
+from veadk.integrations.ve_tos.ve_tos import VeTOS
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
-from veadk.knowledgebase.entry import KnowledgebaseEntry
+from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
+from veadk.knowledgebase.telemetry import record_retrieval_error, viking_search
 from veadk.utils.logger import get_logger
 from veadk.utils.misc import formatted_timestamp, getenv
-from veadk.integrations.ve_tos.ve_tos import VeTOS
-
 
 logger = get_logger(__name__)
+
+_SEARCH_PATH = "/api/knowledge/collection/search_knowledge"
+
+
+def _close_search_session(client: _VikingSDK) -> None:
+    # A failed SDK constructor may have only partially initialized the client.
+    # Cleanup must never mask a search or initialization exception.
+    with suppress(Exception):
+        client.session.close()
+
+
+class VikingKnowledgeBaseService(_VikingSDK):
+    """Use the SDK's initialization and instrumented methods on a fresh client."""
+
+    def __new__(cls, *args, **kwargs):
+        # SDK 1.0.228 reconfigures a process singleton on every construction.
+        # A nested or concurrent search could change the host and credentials
+        # before this request is signed. Keep the SDK singleton untouched.
+        return object.__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            # The SDK opens a session before its initialization ping.
+            _close_search_session(self)
+            raise
+
+
+def _viking_cloud_provider() -> str:
+    return (
+        os.getenv("AGENTKIT_CLOUD_PROVIDER")
+        or os.getenv("CLOUD_PROVIDER")
+        or "volcengine"
+    ).lower()
+
+
+def _viking_access_key_from_env() -> str | None:
+    if _viking_cloud_provider() == "byteplus":
+        return os.getenv("BYTEPLUS_ACCESS_KEY")
+    return os.getenv("VOLCENGINE_ACCESS_KEY")
+
+
+def _viking_secret_key_from_env() -> str | None:
+    if _viking_cloud_provider() == "byteplus":
+        return os.getenv("BYTEPLUS_SECRET_KEY")
+    return os.getenv("VOLCENGINE_SECRET_KEY")
+
+
+def _viking_session_token_from_env() -> str:
+    if _viking_cloud_provider() == "byteplus":
+        return os.getenv("BYTEPLUS_SESSION_TOKEN", "")
+    return os.getenv("VOLCENGINE_SESSION_TOKEN", "")
+
+
+def _clean_api_key(value: str | None) -> str | None:
+    value = (value or "").strip()
+    if not value or value.lower() in {"none", "null"}:
+        return None
+    return value
+
+
+def _viking_api_key_from_env() -> str | None:
+    return _clean_api_key(os.getenv("DATABASE_VIKING_API_KEY"))
+
+
+def _byteplus_viking_region(region: str | None) -> str:
+    """Return the supported BytePlus VikingDB Knowledge Base region."""
+    region = (region or "").strip()
+    if not region or region in {"cn-beijing", "cn-shanghai", "cn-guangzhou"}:
+        return "cn-hongkong"
+    return region
 
 
 def build_vikingdb_knowledgebase_request(
@@ -49,11 +122,12 @@ def build_vikingdb_knowledgebase_request(
     volcengine_secret_key: str,
     session_token: str = "",
     method: Literal["GET", "POST", "PUT", "DELETE"] = "POST",
-    region: str = "cn-beijing",
+    region: str = "",
     params=None,
     data=None,
     doseq=0,
 ) -> Request:
+    region = region or os.getenv("REGION") or "cn-beijing"
     if params:
         for key in params:
             if (
@@ -154,24 +228,26 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
     """
 
     volcengine_access_key: str | None = Field(
-        default_factory=lambda: os.getenv("VOLCENGINE_ACCESS_KEY")
+        default_factory=_viking_access_key_from_env
     )
     volcengine_secret_key: str | None = Field(
-        default_factory=lambda: os.getenv("VOLCENGINE_SECRET_KEY")
+        default_factory=_viking_secret_key_from_env
     )
-    session_token: str = ""
+    session_token: str = Field(default_factory=_viking_session_token_from_env)
+    api_key: str | None = Field(default_factory=_viking_api_key_from_env)
 
     volcengine_project: str = Field(
         default_factory=lambda: os.getenv("DATABASE_VIKING_PROJECT", "default")
+    )
+    resource_id: str = Field(
+        default_factory=lambda: os.getenv("DATABASE_VIKING_RESOURCE_ID", "")
     )
 
     version: str = Field(
         default_factory=lambda: os.getenv("DATABASE_VIKING_VERSION", "2")
     )
 
-    cloud_provider: str = Field(
-        default_factory=lambda: os.getenv("CLOUD_PROVIDER", "volces")
-    )
+    cloud_provider: str = Field(default_factory=_viking_cloud_provider)
 
     region: str = Field(default="")
     base_url: str = Field(default="")
@@ -180,29 +256,59 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
 
     tos_config: TOSConfig | NormalTOSConfig = Field(default_factory=TOSConfig)
 
-    _viking_sdk_client = None
-
     def model_post_init(self, __context: Any) -> None:
-        if not self.region:
-            if self.cloud_provider.lower() == "byteplus":
-                self.region = os.getenv("DATABASE_VIKING_REGION", "cn-hongkong")
-                self.base_url = (
-                    f"https://api-knowledgebase.mlp.{self.region}.bytepluses.com"
-                )
-                self.host = f"api-knowledgebase.mlp.{self.region}.bytepluses.com"
-            else:
-                self.region = os.getenv("DATABASE_VIKING_REGION", "cn-beijing")
-                self.base_url = (
-                    f"https://api-knowledgebase.mlp.{self.region}.volces.com"
-                )
-                self.host = f"api-knowledgebase.mlp.{self.region}.volces.com"
+        self.api_key = _clean_api_key(self.api_key) or _viking_api_key_from_env()
+        if self.cloud_provider.lower() == "byteplus":
+            self.region = _byteplus_viking_region(
+                self.region or os.getenv("DATABASE_VIKING_REGION")
+            )
+            self.base_url = (
+                self.base_url
+                or f"https://api-knowledgebase.mlp.{self.region}.bytepluses.com"
+            )
+            self.host = (
+                self.host or f"api-knowledgebase.mlp.{self.region}.bytepluses.com"
+            )
+            if (
+                "tos_config" not in self.model_fields_set
+                and not os.getenv("DATABASE_TOS_REGION")
+                and not os.getenv("DATABASE_TOS_ENDPOINT")
+            ):
+                self.tos_config.region = self.region
+                self.tos_config.endpoint = f"tos-{self.region}.bytepluses.com"
+        else:
+            self.region = (
+                self.region
+                or os.getenv("DATABASE_VIKING_REGION")
+                or os.getenv("REGION")
+                or "cn-beijing"
+            )
+            self.base_url = (
+                self.base_url
+                or f"https://api-knowledgebase.mlp.{self.region}.volces.com"
+            )
+            self.host = self.host or f"api-knowledgebase.mlp.{self.region}.volces.com"
 
         logger.info(f"Cloud provider: {self.cloud_provider.lower()}")
         logger.info(f"VikingDBKnowledgeBackend: region={self.region}, host={self.host}")
+        logger.info(
+            "VikingDBKnowledgeBackend auth: "
+            + (
+                "API key for knowledge search; AK/SK or IAM for management"
+                if self.api_key
+                else "AK/SK or IAM"
+            )
+        )
 
         self.precheck_index_naming()
 
         # check whether collection exist, if not, create it
+        if self.api_key and not self._has_explicit_management_credentials():
+            logger.info(
+                "Skip VikingDB knowledgebase collection management precheck: "
+                "API key is configured, but AK/SK credentials are not configured."
+            )
+            return
         if not self.collection_status()["existed"]:
             logger.warning(
                 f"VikingDB knowledgebase collection {self.index} does not exist, please create it first..."
@@ -220,15 +326,15 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 "it must start with an English letter, contain only letters, numbers, and underscores, and have a length of 1-128."
             )
 
+    def _has_explicit_management_credentials(self) -> bool:
+        return bool(self.volcengine_access_key and self.volcengine_secret_key)
+
     def _get_tos_client(self, tos_bucket_name: str) -> VeTOS:
         ak = None
         sk = None
         sts_token = None
         if not (self.volcengine_access_key and self.volcengine_secret_key):
-            cred = self._set_service_info()
-            ak = cred.access_key_id
-            sk = cred.secret_access_key
-            sts_token = cred.session_token
+            ak, sk, sts_token = self._get_ak_sk_sts()
 
         return VeTOS(
             ak=ak or self.volcengine_access_key,
@@ -403,10 +509,12 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         DELETE_COLLECTION_PATH = "/api/knowledge/collection/delete"
 
         response = self._do_request(
-            body={
-                "name": self.index,
-                "project": self.volcengine_project,
-            },
+            body=self._with_resource_id(
+                {
+                    "name": self.index,
+                    "project": self.volcengine_project,
+                }
+            ),
             path=DELETE_COLLECTION_PATH,
             method="POST",
         )
@@ -419,11 +527,13 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
     def delete_doc_by_id(self, id: str) -> bool:
         DELETE_DOC_PATH = "/api/knowledge/doc/delete"
         response = self._do_request(
-            body={
-                "collection_name": self.index,
-                "project": self.volcengine_project,
-                "doc_id": id,
-            },
+            body=self._with_resource_id(
+                {
+                    "collection_name": self.index,
+                    "project": self.volcengine_project,
+                    "doc_id": id,
+                }
+            ),
             path=DELETE_DOC_PATH,
             method="POST",
         )
@@ -441,12 +551,14 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         """
         LIST_DOCS_PATH = "/api/knowledge/doc/list"
         response = self._do_request(
-            body={
-                "collection_name": self.index,
-                "project": self.volcengine_project,
-                "offset": offset,
-                "limit": limit,
-            },
+            body=self._with_resource_id(
+                {
+                    "collection_name": self.index,
+                    "project": self.volcengine_project,
+                    "offset": offset,
+                    "limit": limit,
+                }
+            ),
             path=LIST_DOCS_PATH,
             method="POST",
         )
@@ -465,12 +577,14 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         """
         LIST_CHUNKS_PATH = "/api/knowledge/point/list"
         response = self._do_request(
-            body={
-                "collection_name": self.index,
-                "project": self.volcengine_project,
-                "offset": offset,
-                "limit": limit,
-            },
+            body=self._with_resource_id(
+                {
+                    "collection_name": self.index,
+                    "project": self.volcengine_project,
+                    "offset": offset,
+                    "limit": limit,
+                }
+            ),
             path=LIST_CHUNKS_PATH,
             method="POST",
         )
@@ -493,10 +607,12 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
     def collection_status(self):
         COLLECTION_INFO_PATH = "/api/knowledge/collection/info"
         response = self._do_request(
-            body={
-                "name": self.index,
-                "project": self.volcengine_project,
-            },
+            body=self._with_resource_id(
+                {
+                    "name": self.index,
+                    "project": self.volcengine_project,
+                }
+            ),
             path=COLLECTION_INFO_PATH,
             method="POST",
         )
@@ -569,12 +685,14 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         ADD_DOC_PATH = "/api/knowledge/doc/add"
 
         response = self._do_request(
-            body={
-                "collection_name": self.index,
-                "project": self.volcengine_project,
-                "add_type": "tos",
-                "tos_path": tos_url,
-            },
+            body=self._with_resource_id(
+                {
+                    "collection_name": self.index,
+                    "project": self.volcengine_project,
+                    "add_type": "tos",
+                    "tos_path": tos_url,
+                }
+            ),
             path=ADD_DOC_PATH,
             method="POST",
         )
@@ -607,36 +725,86 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             "chunk_diffusion_count": chunk_diffusion_count,
         }
 
-        ak = None
-        sk = None
-        sts_token = None
-        if not (self.volcengine_access_key and self.volcengine_secret_key):
-            cred = self._set_service_info()
-            ak = cred.access_key_id
-            sk = cred.secret_access_key
-            sts_token = cred.session_token
+        if self.api_key:
+            logger.info(
+                "Search VikingDB knowledgebase using API key auth: "
+                f"collection={self.index}, project={self.volcengine_project}"
+            )
+            body = {
+                "name": self.index,
+                "project": self.volcengine_project,
+                "query": query,
+                "limit": top_k,
+                "dense_weight": 0.5,
+                "post_processing": post_precessing,
+            }
+            if query_param is not None:
+                body["query_param"] = query_param
+            body = self._with_resource_id(body)
+            with viking_search(self.index, query, top_k, sdk=False) as observation:
+                response = self._do_request(
+                    body=body,
+                    path=_SEARCH_PATH,
+                    method="POST",
+                    auth_mode="api_key",
+                )
+                observation.match_outcome(response)
+                if response.get("code") not in (0, None):
+                    observation.error_type = (
+                        observation.error_type or "VikingBusinessError"
+                    )
+                    raise ValueError(f"Error during knowledge search: {response}")
+                response = response.get("data", response)
+                observation.response = response
+        else:
+            ak, sk, sts_token = self._get_ak_sk_sts()
+            logger.info(
+                "Search VikingDB knowledgebase using AK/SK or IAM auth: "
+                f"collection={self.index}, project={self.volcengine_project}"
+            )
 
-        self._viking_sdk_client = VikingKnowledgeBaseService(
-            host=self.host,
-            ak=ak or self.volcengine_access_key,
-            sk=sk or self.volcengine_secret_key,
-            sts_token=sts_token or self.session_token,
-            scheme=self.schema,
-        )
+            client = VikingKnowledgeBaseService(
+                host=self.host,
+                ak=ak,
+                sk=sk,
+                sts_token=sts_token,
+                scheme=self.schema,
+            )
 
-        response = self._viking_sdk_client.search_knowledge(
-            collection_name=self.index,
-            project=self.volcengine_project,
-            query=query,
-            limit=top_k,
-            query_param=query_param,
-            post_processing=post_precessing,
-        )
+            try:
+                with viking_search(self.index, query, top_k, sdk=True) as observation:
+                    # On HTTP 200, volcengine 1.0.228 reads data without checking
+                    # or returning the top-level code. A nonzero code with data={}
+                    # would look like zero matches. Rely on SDK exceptions here
+                    # because an empty result_list alone cannot establish failure.
+                    response = client.search_knowledge(
+                        collection_name=self.index,
+                        project=self.volcengine_project,
+                        query=query,
+                        limit=top_k,
+                        query_param=query_param,
+                        post_processing=post_precessing,
+                        resource_id=self.resource_id or None,
+                    )
+                    observation.response = response
+            finally:
+                _close_search_session(client)
 
         logger.debug(
             f"Search knowledge {self.index} using project {self.volcengine_project} original response: {response}"
         )
 
+        try:
+            entries = self._parse_search_entries(response)
+        except Exception as exc:
+            if observation.error_type:
+                record_retrieval_error(exc, observation.error_type)
+            raise
+        if observation.error_type:
+            record_retrieval_error(entries, observation.error_type)
+        return entries
+
+    def _parse_search_entries(self, response: dict) -> list[KnowledgebaseEntry]:
         entries = []
         if not response.get("result_list", []):
             logger.warning(
@@ -652,6 +820,19 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 metadata = {}
                 for meta in doc_meta_list:
                     metadata[meta["field_name"]] = meta["field_value"]
+
+                point_id = result.get("point_id")
+                if isinstance(point_id, str) and point_id.strip():
+                    # An invalid supplemental ID must not break model_dump_json().
+                    try:
+                        point_id.encode("utf-8")
+                    except UnicodeEncodeError:
+                        pass
+                    else:
+                        metadata.setdefault("id", point_id)
+                score = result.get("score")
+                if _is_score(score):
+                    metadata.setdefault("score", score)
 
                 entries.append(
                     KnowledgebaseEntry(
@@ -681,40 +862,79 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         cred = get_credential_from_vefaas_iam()
         return cred
 
+    def _get_ak_sk_sts(self) -> tuple[str, str, str]:
+        if self.volcengine_access_key and self.volcengine_secret_key:
+            return (
+                self.volcengine_access_key,
+                self.volcengine_secret_key,
+                self.session_token,
+            )
+        cred = self._set_service_info()
+        return cred.access_key_id, cred.secret_access_key, cred.session_token
+
     def _do_request(
         self,
         body: dict,
         path: str,
         method: Literal["GET", "POST", "PUT", "DELETE"] = "POST",
+        auth_mode: Literal["ak_sk", "api_key"] = "ak_sk",
     ) -> dict:
         full_path = f"{self.base_url}{path}"
 
-        ak = None
-        sk = None
-        sts_token = None
-        if not (self.volcengine_access_key and self.volcengine_secret_key):
-            cred = self._set_service_info()
-            ak = cred.access_key_id
-            sk = cred.secret_access_key
-            sts_token = cred.session_token
-
-        request = build_vikingdb_knowledgebase_request(
-            path=path,
-            volcengine_access_key=ak or self.volcengine_access_key,
-            volcengine_secret_key=sk or self.volcengine_secret_key,
-            session_token=sts_token or self.session_token,
-            method=method,
-            data=body,
-            region=self.region,
-        )
-        response = requests.request(
-            method=method,
-            url=full_path,
-            headers=request.headers,
-            data=request.body,
-        )
-        if not response.ok:
-            logger.error(
-                f"VikingDBKnowledgeBackend error during request: {response.json()}"
+        if auth_mode == "api_key":
+            if not self.api_key:
+                raise ValueError("VikingDB API key is required for API key auth mode.")
+            logger.debug(
+                "VikingDB knowledgebase request uses API key auth: path=%s", path
             )
-        return response.json()
+            response = requests.request(
+                method=method,
+                url=full_path,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                data=json.dumps(body),
+            )
+        else:
+            ak, sk, sts_token = self._get_ak_sk_sts()
+            logger.debug(
+                "VikingDB knowledgebase request uses AK/SK or IAM auth: path=%s",
+                path,
+            )
+            request = build_vikingdb_knowledgebase_request(
+                path=path,
+                volcengine_access_key=ak,
+                volcengine_secret_key=sk,
+                session_token=sts_token,
+                method=method,
+                data=body,
+                region=self.region,
+            )
+            response = requests.request(
+                method=method,
+                url=full_path,
+                headers=request.headers,
+                data=request.body,
+            )
+        if response.ok:
+            return response.json()
+
+        # An override can retry or return cached data. Only propagate this
+        # status if it hands back the failed response or its parsing exception.
+        try:
+            payload = response.json()
+        except Exception as exc:
+            if path == _SEARCH_PATH:
+                record_retrieval_error(exc, str(response.status_code))
+            raise
+        if path == _SEARCH_PATH:
+            record_retrieval_error(payload, str(response.status_code))
+        logger.error(f"VikingDBKnowledgeBackend error during request: {payload}")
+        return payload
+
+    def _with_resource_id(self, body: dict) -> dict:
+        if self.resource_id:
+            return {**body, "resource_id": self.resource_id}
+        return body

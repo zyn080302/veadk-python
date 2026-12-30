@@ -205,29 +205,16 @@ def llm_gen_ai_usage_total_tokens(params: LLMAttributesParams) -> ExtractorRespo
     return ExtractorResponse(content=None)
 
 
-# FIXME
 def llm_gen_ai_usage_cache_creation_input_tokens(
     params: LLMAttributesParams,
 ) -> ExtractorResponse:
-    """Extract the number of tokens used for cache creation.
+    """Omit cache creation usage until response metadata provides it
 
-    Provides the count of tokens used for creating cached content,
-    which affects cost calculation in caching-enabled models.
-
-    Args:
-        params: LLM execution parameters containing response metadata
-
-    Returns:
-        ExtractorResponse: Response containing cache creation token count or None
+    cached_content_token_count measures cache reads, not cache creation
     """
-    if params.llm_response.usage_metadata:
-        return ExtractorResponse(
-            content=params.llm_response.usage_metadata.cached_content_token_count,
-        )
     return ExtractorResponse(content=None)
 
 
-# FIXME
 def llm_gen_ai_usage_cache_read_input_tokens(
     params: LLMAttributesParams,
 ) -> ExtractorResponse:
@@ -774,6 +761,36 @@ def llm_output_value(params: LLMAttributesParams) -> ExtractorResponse:
     )
 
 
+def _request_function_declarations(llm_request) -> dict[str, object]:
+    """Return function declarations already built for the outgoing request."""
+    declarations = {}
+    config = getattr(llm_request, "config", None)
+
+    for tool_group in getattr(config, "tools", None) or []:
+        for declaration in getattr(tool_group, "function_declarations", None) or []:
+            name = getattr(declaration, "name", None)
+            if name:
+                declarations[name] = declaration
+
+    return declarations
+
+
+def _function_parameters_json(declaration) -> str:
+    """Serialize function parameters across supported google-adk versions."""
+    if declaration is None:
+        return "{}"
+
+    parameters = getattr(declaration, "parameters", None)
+    if parameters is not None:
+        model_dump_json = getattr(parameters, "model_dump_json", None)
+        if callable(model_dump_json):
+            return model_dump_json(exclude_none=True)
+        return safe_json_serialize(parameters)
+
+    parameters_json_schema = getattr(declaration, "parameters_json_schema", None)
+    return safe_json_serialize(parameters_json_schema or {})
+
+
 def llm_gen_ai_request_functions(params: LLMAttributesParams) -> ExtractorResponse:
     """Extract available functions/tools from the LLM request.
 
@@ -788,21 +805,19 @@ def llm_gen_ai_request_functions(params: LLMAttributesParams) -> ExtractorRespon
         ExtractorResponse: Response containing list of function metadata
     """
     functions = []
+    declarations = _request_function_declarations(params.llm_request)
 
-    for idx, (tool_name, tool_instance) in enumerate(
-        params.llm_request.tools_dict.items()
-    ):
+    for idx, tool_instance in enumerate(params.llm_request.tools_dict.values()):
+        declaration = declarations.get(tool_instance.name)
+        if declaration is None:
+            declaration = tool_instance._get_declaration()  # type: ignore
+
         functions.append(
             {
                 f"gen_ai.request.functions.{idx}.name": tool_instance.name,
                 f"gen_ai.request.functions.{idx}.description": tool_instance.description,
-                f"gen_ai.request.functions.{idx}.parameters": str(
-                    tool_instance._get_declaration().parameters.model_dump_json(  # type: ignore
-                        exclude_none=True
-                    )
-                    if tool_instance._get_declaration()
-                    and tool_instance._get_declaration().parameters  # type: ignore
-                    else {}
+                f"gen_ai.request.functions.{idx}.parameters": (
+                    _function_parameters_json(declaration)
                 ),
             }
         )

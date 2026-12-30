@@ -12,8 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenAI Codex SDK runtime."""
+"""OpenAI Codex SDK runtime.
 
-from veadk.runtime.codex.runtime import CodexRuntime
+The implementation is imported lazily so configuration, translation, and tool
+bridge helpers remain usable when the optional ``openai-codex`` SDK is absent.
 
-__all__ = ["CodexRuntime"]
+:func:`current_workspace` is deliberately *not* lazy: an ADK tool imports it to
+find the directory the sandbox is working in, and that tool module has to stay
+importable in processes where the Codex SDK is not installed (the same tool is
+routinely run by other runtimes, and by unit tests).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from veadk.runtime.codex.config import CodexRuntimeConfig
+from veadk.runtime.codex.workspace import current_workspace
+
+if TYPE_CHECKING:
+    from veadk.runtime.codex.runtime import CodexRuntime
+    from veadk.runtime.codex.runtime import release_codex_session
+    from veadk.runtime.codex.runtime import shutdown_codex_runtime
+    from veadk.runtime.codex.turn_control import CodexTurnAdmissionTimeout
+
+__all__ = [
+    "CodexRuntime",
+    "CodexRuntimeConfig",
+    "CodexTurnAdmissionTimeout",
+    "current_workspace",
+    "release_codex_session",
+    "shutdown_codex_runtime",
+]
+
+_RUNTIME_LAZY = ("CodexRuntime", "release_codex_session", "shutdown_codex_runtime")
+_TURN_CONTROL_LAZY = ("CodexTurnAdmissionTimeout",)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _RUNTIME_LAZY:
+        from veadk.runtime.codex import runtime
+
+        return getattr(runtime, name)
+    if name in _TURN_CONTROL_LAZY:
+        from veadk.runtime.codex import turn_control
+
+        return getattr(turn_control, name)
+    raise AttributeError(name)

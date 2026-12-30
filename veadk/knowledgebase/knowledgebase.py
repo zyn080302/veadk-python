@@ -14,12 +14,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Literal, Union
+from collections.abc import Callable
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
 from veadk.knowledgebase.entry import KnowledgebaseEntry
+from veadk.knowledgebase.telemetry import retrieval
 from veadk.knowledgebase.types import KnowledgebaseProfile
 from veadk.utils.logger import get_logger
 
@@ -47,6 +49,12 @@ def _get_backend_cls(backend: str) -> type[BaseKnowledgebaseBackend]:
                 )
 
                 return RedisKnowledgeBackend
+            case "milvus":
+                from veadk.knowledgebase.backends.milvus_backend import (
+                    MilvusKnowledgeBackend,
+                )
+
+                return MilvusKnowledgeBackend
             case "tos_vector":
                 from veadk.knowledgebase.backends.tos_vector_backend import (
                     TosVectorKnowledgeBackend,
@@ -65,6 +73,12 @@ def _get_backend_cls(backend: str) -> type[BaseKnowledgebaseBackend]:
                 )
 
                 return ContextSearchBackend
+            case "openviking":
+                from veadk.knowledgebase.backends.openviking_backend import (
+                    OpenVikingKnowledgeBackend,
+                )
+
+                return OpenVikingKnowledgeBackend
             case _:
                 raise ValueError(f"Unsupported knowledgebase backend: {backend}")
     except ImportError as e:
@@ -73,26 +87,31 @@ def _get_backend_cls(backend: str) -> type[BaseKnowledgebaseBackend]:
                 "KnowledgeBase functionality requires 'veadk-python[extensions]'. "
                 "Please install it via `pip install veadk-python[extensions]`."
             ) from e
-        raise e
+        raise
 
 
 class KnowledgeBase(BaseModel):
     """A knowledge base for storing user-related information.
 
     This class represents a knowledge base used to store and retrieve user-specific data.
-    It supports multiple backend options, including in-memory, OpenSearch, Redis, and Volcengine's
-    VikingDB. The knowledge base allows for efficient document retrieval based on similarity,
-    with the ability to configure backend-specific settings.
+    It supports multiple backend options, including in-memory, OpenSearch, Redis,
+    Volcengine VikingDB, Context Search, and OpenViking resources. The knowledge
+    base allows document retrieval through the selected backend, with backend-
+    specific settings.
 
     Attributes:
         name (str): The name of the knowledge base. Default is "user_knowledgebase".
         description (str): A description of the knowledge base. Default is "This knowledgebase stores some user-related information."
-        backend (Union[Literal["local", "opensearch", "viking", "redis"], BaseKnowledgebaseBackend]):
+        backend (Union[Literal["local", "opensearch", "viking", "redis", "milvus", "tos_vector", "context_search", "openviking"], BaseKnowledgebaseBackend]):
             The type of backend to use for storing and querying the knowledge base. Supported options include:
             - 'local' for in-memory storage (data is lost when the program exits).
             - 'opensearch' for OpenSearch (requires OpenSearch cluster).
             - 'viking' for Volcengine VikingDB (requires VikingDB service).
             - 'redis' for Redis with vector search capability (requires Redis).
+            - 'milvus' for Milvus vector database (requires Milvus).
+            - 'tos_vector' for TOS-backed vector retrieval.
+            - 'context_search' for Volcengine Context Search.
+            - 'openviking' for OpenViking resources-based retrieval.
             Default is 'local'.
         backend_config (dict): Configuration dictionary for the selected backend.
         top_k (int): The number of top similar documents to retrieve during a search. Default is 10.
@@ -100,19 +119,28 @@ class KnowledgeBase(BaseModel):
         index (str): The name of the knowledge base index.
 
     Notes:
-        Please ensure that you have set the embedding-related configurations in environment variables.
+        Vector backends such as 'local', 'opensearch', and 'redis' require
+        embedding-related environment variables. Resource/search-service backends
+        such as 'openviking' and 'context_search' use their own service configs.
     """
 
     name: str = "user_knowledgebase"
 
     description: str = "This knowledgebase stores some user-related information."
 
-    backend: Union[
+    backend: (
         Literal[
-            "local", "opensearch", "viking", "redis", "tos_vector", "context_search"
-        ],
-        BaseKnowledgebaseBackend,
-    ] = "local"
+            "local",
+            "opensearch",
+            "viking",
+            "redis",
+            "milvus",
+            "tos_vector",
+            "context_search",
+            "openviking",
+        ]
+        | BaseKnowledgebaseBackend
+    ) = "local"
 
     backend_config: dict = Field(default_factory=dict)
 
@@ -126,7 +154,7 @@ class KnowledgeBase(BaseModel):
 
     query_with_user_profile: bool = False
 
-    def model_post_init(self, __context: Any) -> None:
+    def model_post_init(self, __context: Any, /) -> None:
         if isinstance(self.backend, BaseKnowledgebaseBackend):
             self._backend = self.backend
             self.index = self._backend.index
@@ -239,20 +267,29 @@ class KnowledgeBase(BaseModel):
         """Search knowledge from knowledgebase"""
         top_k = top_k if top_k != 0 else self.top_k
 
-        _entries = self._backend.search(query=query, top_k=top_k, **kwargs)
+        with retrieval(self.backend, self._backend, query, top_k) as observation:
+            _entries = self._backend.search(query=query, top_k=top_k, **kwargs)
+            observation.match_outcome(_entries)
 
-        entries = []
-        for entry in _entries:
-            if isinstance(entry, KnowledgebaseEntry):
-                entries.append(entry)
-            elif isinstance(entry, str):
-                entries.append(KnowledgebaseEntry(content=entry))
-            else:
-                logger.error(
-                    f"Unsupported entry type from backend search method: {type(entry)} with {entry}. Expected `KnowledgebaseEntry` or `str`. Skip for this entry."
-                )
+            entries = []
+            for entry in _entries:
+                if isinstance(entry, KnowledgebaseEntry):
+                    entries.append(entry)
+                elif isinstance(entry, str):
+                    entries.append(KnowledgebaseEntry(content=entry))
+                else:
+                    logger.error(
+                        f"Unsupported entry type from backend search method: {type(entry)} with {entry}. Expected `KnowledgebaseEntry` or `str`. Skip for this entry."
+                    )
 
-        return entries
+            observation.entries = entries
+            return entries
+
+    def close(self) -> None:
+        """Release backend resources when the backend exposes a close hook."""
+        close = getattr(self._backend, "close", None)
+        if callable(close):
+            close()
 
     def __getattr__(self, name) -> Callable:
         """In case of knowledgebase have no backends' methods (`delete`, `list_chunks`, etc)

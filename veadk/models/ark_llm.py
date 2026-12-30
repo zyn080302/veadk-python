@@ -15,6 +15,7 @@
 # adapted from Google ADK models adk-python/blob/main/src/google/adk/models/lite_llm.py at f1f44675e4a86b75e72cfd838efd8a0399f23e24 · google/adk-python
 
 import base64
+import copy
 import json
 import time
 from typing import Any, Dict, Union, AsyncGenerator, Tuple, List, Optional, Literal
@@ -34,7 +35,6 @@ from volcenginesdkarkruntime.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseFunctionToolCall,
-    ResponseReasoningSummaryTextDeltaEvent,
     ResponseTextDeltaEvent,
     ResponseCompletedEvent,
     ResponseIncompleteEvent,
@@ -60,13 +60,28 @@ from volcenginesdkarkruntime._exceptions import ArkBadRequestError
 
 from veadk.config import settings
 from veadk.consts import DEFAULT_VIDEO_MODEL_API_BASE
+from veadk.tracing.telemetry.litellm_response_id import ResponseIdRecorder
+from veadk.tracing.telemetry.protocol_response_id import ProtocolResponseCapture
+from veadk.tracing.telemetry.timing import ModelTiming, response_field
 from veadk.utils.adk_compat import (
     get_previous_interaction_id,
     llm_request_has_field,
 )
-from veadk.utils.logger import get_logger
+from veadk.utils.logger import (
+    get_logger,
+    safe_info,
+    safe_warning,
+)
 
 logger = get_logger(__name__)
+
+
+def _safe_len(value: Any) -> int:
+    return len(value) if isinstance(value, (str, bytes, list, tuple, dict, set)) else 0
+
+
+def _elapsed_ms(start: float) -> float:
+    return round((time.monotonic() - start) * 1000.0, 3)
 
 
 _ARK_TEXT_FIELD_TYPES = {"json_object", "json_schema"}
@@ -101,6 +116,7 @@ ark_supported_fields = [
     "tools",
     "top_p",
     "max_tool_calls",
+    "context_management",
     "expire_at",
     "extra_headers",
     "extra_query",
@@ -259,6 +275,8 @@ def _get_content(
 
 def _content_to_input_item(
     content: types.Content,
+    *,
+    text_before_tool_calls: bool = False,
 ) -> Union[ResponseInputItemParam, List[ResponseInputItemParam]]:
     role = _to_ark_role(content.role)
 
@@ -283,6 +301,11 @@ def _content_to_input_item(
         if input_content:
             return input_content
     else:  # model
+        # Portable replay keeps a tool call adjacent to its result. Otherwise
+        # explanatory text can prematurely close the tool-call message group.
+        if input_content and text_before_tool_calls:
+            input_list.append(input_content)
+            input_content = None
         # 3. Processing model messages
         for part in content.parts:
             if part.function_call:
@@ -294,9 +317,8 @@ def _content_to_input_item(
                         type="function_call",
                     )
                 )
-            elif part.text or part.inline_data:
-                if input_content:
-                    input_list.append(input_content)
+        if input_content:
+            input_list.append(input_content)
     return input_list
 
 
@@ -373,6 +395,8 @@ def _responses_schema_to_text(
 
 def _get_responses_inputs(
     llm_request: LlmRequest,
+    *,
+    text_before_tool_calls: bool = False,
 ) -> Tuple[
     Optional[str],
     Optional[List[ResponseInputItemParam]],
@@ -390,7 +414,9 @@ def _get_responses_inputs(
         # Each content represents `one conversation`.
         # This `one conversation` may contain `multiple pieces of content`,
         # but it cannot contain `multiple conversations`.
-        input_item_or_list = _content_to_input_item(content)
+        input_item_or_list = _content_to_input_item(
+            content, text_before_tool_calls=text_before_tool_calls
+        )
         if isinstance(input_item_or_list, list):
             input_params.extend(input_item_or_list)
         elif input_item_or_list:
@@ -518,7 +544,7 @@ def request_reorganization_by_ark(
     # After enabling caching, output_schema(text) cannot be used. Caching must be disabled.
     if _is_caching_enabled(request_data) and request_data.get("text") is not None:
         logger.warning(
-            "Caching is enabled, but text is provided. Ark does not support caching with text. Caching will be disabled."
+            "Caching is enabled, but text is provided. Ark does not support caching with text. Caching will be disabled.",
         )
         _remove_caching(request_data)
 
@@ -582,10 +608,24 @@ def record_logs(raw_response: ArkTypeResponse):
             logger.info(
                 f"Ark response: Received Response from model `{raw_response.model}` with id `{raw_response.id}`. "
                 f"Status: `{raw_response.status}`. "
-                f"{error_message}"
+                f"{error_message}",
             )
     except Exception:
         logger.exception("Failed to record Ark response logs")
+
+
+def _reasoning_text(output: ResponseReasoningItem) -> str:
+    for field in ("summary", "content"):
+        texts = []
+        for item in response_field(output, field) or []:
+            if field == "content" and response_field(item, "type") != "reasoning_text":
+                continue
+            text = response_field(item, "text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        if texts:
+            return "\n".join(texts)
+    return ""
 
 
 def event_to_generate_content_response(
@@ -598,12 +638,9 @@ def event_to_generate_content_response(
     if not is_partial:
         for output in event.output:
             if isinstance(output, ResponseReasoningItem):
-                parts.append(
-                    types.Part(
-                        text="\n".join([summary.text for summary in output.summary]),
-                        thought=True,
-                    )
-                )
+                text = _reasoning_text(output)
+                if text:
+                    parts.append(types.Part(text=text, thought=True))
             elif isinstance(output, ResponseOutputMessage):
                 text = ""
                 if isinstance(output.content, list):
@@ -620,8 +657,15 @@ def event_to_generate_content_response(
                 parts.append(part)
 
     else:
-        if isinstance(event, ResponseReasoningSummaryTextDeltaEvent):
-            parts.append(types.Part(text=event.delta, thought=True))
+        # Older Ark SDKs may decode reasoning_text deltas as ResponseCreatedEvent.
+        if response_field(event, "type") in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            delta = response_field(event, "delta")
+            if not isinstance(delta, str) or not delta:
+                return None
+            parts.append(types.Part(text=delta, thought=True))
         elif isinstance(event, ResponseTextDeltaEvent):
             parts.append(types.Part.from_text(text=event.delta))
         elif isinstance(event, ResponseCompletedEvent) or isinstance(
@@ -689,17 +733,50 @@ class ArkLlmClient:
             api_key = settings.model.api_key
 
         # 2. Call openai responses
+        model = kwargs.get("model")
+        client_start = time.monotonic()
+        safe_info(
+            logger,
+            f"[llm-dispatch] client create begin model={model} api_base={api_base}",
+        )
         client = AsyncArk(
             base_url=api_base,
             api_key=api_key,
         )
+        safe_info(
+            logger,
+            f"[llm-dispatch] client create end model={model} "
+            f"elapsed_ms={_elapsed_ms(client_start)}",
+        )
 
-        raw_response = await client.responses.create(**kwargs)
+        request_start = time.monotonic()
+        safe_info(
+            logger,
+            f"[llm-dispatch] responses.create begin model={model} "
+            f"stream={kwargs.get('stream')}",
+        )
+        try:
+            raw_response = await client.responses.create(**kwargs)
+        except BaseException as error:
+            safe_warning(
+                logger,
+                f"[llm-dispatch] responses.create error model={model} "
+                f"elapsed_ms={_elapsed_ms(request_start)} "
+                f"error={type(error).__name__}",
+            )
+            raise
+        safe_info(
+            logger,
+            f"[llm-dispatch] responses.create end model={model} "
+            f"elapsed_ms={_elapsed_ms(request_start)} "
+            f"response_type={type(raw_response).__name__}",
+        )
         return raw_response
 
 
 class ArkLlm(Gemini):
     model: str
+    fallbacks: Optional[List[str]] = None
     llm_client: ArkLlmClient = Field(default_factory=ArkLlmClient)
     _additional_args: Dict[str, Any] = None
     use_interactions_api: bool = True
@@ -710,8 +787,8 @@ class ArkLlm(Gemini):
         if not llm_request_has_field("previous_interaction_id"):
             raise ImportError(
                 "If using the ResponsesAPI, "
-                "please upgrade the version of google-adk to `1.21.0` or higher with the command: "
-                "`pip install -U 'google-adk>=1.21.0'`"
+                "please upgrade the version of google-adk to `1.34.0` or higher with the command: "
+                "`pip install -U 'google-adk>=1.34.0'`"
             )
         super().__init__(**kwargs)
         self.enable_responses_cache = kwargs.get("enable_responses_cache", True)
@@ -721,6 +798,7 @@ class ArkLlm(Gemini):
         self._additional_args.pop("messages", None)
         self._additional_args.pop("tools", None)
         self._additional_args.pop("stream", None)
+        self._additional_args.pop("fallbacks", None)
         self._additional_args.pop("enable_responses_cache", None)
         if drop_params is not None:
             self._additional_args["drop_params"] = drop_params
@@ -737,11 +815,25 @@ class ArkLlm(Gemini):
         Yields:
           LlmResponse: The model response.
         """
+        start = time.monotonic()
+        content_count = _safe_len(getattr(llm_request, "contents", None))
+        safe_info(
+            logger,
+            f"[llm-dispatch] generate_content enter model={self.model} "
+            f"stream={stream} contents={content_count}",
+        )
         self._maybe_append_user_content(llm_request)
         # logger.debug(_build_request_log(llm_request))
 
+        from veadk.routing.context import get_turn_context
+
+        turn = get_turn_context()
+
         instructions, input_param, tools, text_format, generation_params = (
-            _get_responses_inputs(llm_request)
+            _get_responses_inputs(
+                llm_request,
+                text_before_tool_calls=turn is not None and not turn.selection.shadow,
+            )
         )
 
         if "functions" in self._additional_args:
@@ -765,61 +857,177 @@ class ArkLlm(Gemini):
 
         if generation_params:
             responses_args.update(generation_params)
+        input_items = _safe_len(input_param)
+        tool_count = _safe_len(tools)
+        safe_info(
+            logger,
+            f"[llm-dispatch] request built model={self.model} stream={stream} "
+            f"input_items={input_items} tools={tool_count} "
+            f"elapsed_ms={_elapsed_ms(start)}",
+        )
+        responses = 0
         try:
-            async for llm_response in self.generate_content_via_responses(
-                responses_args.copy(), stream=stream
+            async for llm_response in self._generate_content_with_fallbacks(
+                responses_args, stream=stream
             ):
+                responses += 1
                 yield llm_response
-        except ArkBadRequestError as e:
-            # Check if it is PreviousResponseNotFound
-            is_expired = False
-            if hasattr(e, "body") and isinstance(e.body, dict):
-                if e.body.get("code") == "InvalidParameter.PreviousResponseNotFound":
-                    is_expired = True
+        finally:
+            safe_info(
+                logger,
+                f"[llm-dispatch] generate_content exit model={self.model} "
+                f"stream={stream} responses={responses} "
+                f"elapsed_ms={_elapsed_ms(start)}",
+            )
 
-            if is_expired:
-                logger.warning(
-                    f"Interaction expired (PreviousResponseNotFound). Retrying without previous_response_id. Error: {e}"
-                )
-                # Remove previous_response_id
-                if "previous_response_id" in responses_args:
-                    del responses_args["previous_response_id"]
-                # Retry
-                try:
-                    async for llm_response in self.generate_content_via_responses(
-                        responses_args.copy(), stream=stream
-                    ):
-                        yield llm_response
-                except Exception:
+    async def _generate_content_with_fallbacks(
+        self, responses_args: dict, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        """Try the primary Ark model and configured fallbacks in order.
+
+        A fallback is safe only before an attempt has yielded output. Once a
+        streaming response has reached the caller, switching models would mix
+        chunks from two responses, so the original error is propagated.
+        """
+        models = [self.model, *(self.fallbacks or [])]
+
+        for index, model in enumerate(models):
+            attempt_args = copy.deepcopy(responses_args)
+            attempt_args["model"] = model
+            yielded_response = False
+
+            try:
+                async for llm_response in self.generate_content_via_responses(
+                    attempt_args, stream=stream
+                ):
+                    yielded_response = True
+                    yield llm_response
+                return
+            except Exception as error:
+                if yielded_response:
                     logger.exception(
-                        "Retry without previous_response_id failed in Ark Responses API"
+                        f"Ark Responses API streaming request failed after model `{model}` emitted output; fallback is unsafe",
                     )
                     raise
-            else:
-                logger.exception("Ark Responses API request failed")
-                raise
-        except Exception:
-            logger.exception("Unexpected error in Ark Responses API generation")
-            raise
+
+                failure = error
+                if self._is_previous_response_not_found(error):
+                    logger.warning(
+                        f"Interaction expired for model `{model}` (PreviousResponseNotFound). Retrying without previous_response_id. Error: {error}",
+                    )
+                    responses_args = copy.deepcopy(responses_args)
+                    responses_args.pop("previous_response_id", None)
+                    retry_args = copy.deepcopy(responses_args)
+                    retry_args["model"] = model
+                    retry_yielded_response = False
+                    try:
+                        async for llm_response in self.generate_content_via_responses(
+                            retry_args, stream=stream
+                        ):
+                            retry_yielded_response = True
+                            yield llm_response
+                        return
+                    except Exception as retry_error:
+                        if retry_yielded_response:
+                            logger.exception(
+                                f"Ark Responses API streaming retry failed after model `{model}` emitted output; fallback is unsafe",
+                            )
+                            raise
+                        failure = retry_error
+
+                if index + 1 < len(models):
+                    next_model = models[index + 1]
+                    logger.warning(
+                        f"Ark Responses API request with model `{model}` failed. Falling back to `{next_model}`. Error: {failure}",
+                    )
+                    continue
+
+                logger.error(
+                    f"Ark Responses API request failed for all configured models. Last model: `{model}`. Error: {failure}",
+                )
+                raise failure.with_traceback(failure.__traceback__)
+
+    @staticmethod
+    def _is_previous_response_not_found(error: Exception) -> bool:
+        return (
+            isinstance(error, ArkBadRequestError)
+            and isinstance(getattr(error, "body", None), dict)
+            and error.body.get("code") == "InvalidParameter.PreviousResponseNotFound"
+        )
 
     async def generate_content_via_responses(
         self, responses_args: dict, stream: bool = False
     ):
+        model = responses_args["model"]
+        prepare_start = time.monotonic()
+        input_items = _safe_len(responses_args.get("input"))
+        tool_count = _safe_len(responses_args.get("tools"))
+        safe_info(
+            logger,
+            f"[llm-dispatch] aresponses prepare begin model={model} stream={stream} "
+            f"input_items={input_items} tools={tool_count}",
+        )
         responses_args = request_reorganization_by_ark(
             responses_args, enable_responses_cache=self.enable_responses_cache
         )
-        if stream:
-            responses_args["stream"] = True
-            async for part in await self.llm_client.aresponses(**responses_args):
-                llm_response = event_to_generate_content_response(
-                    event=part, is_partial=True, model_version=self.model
+        safe_info(
+            logger,
+            f"[llm-dispatch] aresponses prepare end model={model} "
+            f"elapsed_ms={_elapsed_ms(prepare_start)}",
+        )
+        with ModelTiming(streaming=stream, model=model) as timing:
+            recorder = ResponseIdRecorder(attempt=timing.span)
+            capture = ProtocolResponseCapture(
+                model=model, stream=stream, attempt_span=timing.span
+            )
+            if stream:
+                responses_args["stream"] = True
+                request_start = time.monotonic()
+                response = await self.llm_client.aresponses(**responses_args)
+                safe_info(
+                    logger,
+                    f"[llm-dispatch] aresponses response model={model} stream=True "
+                    f"elapsed_ms={_elapsed_ms(request_start)}",
                 )
-                if llm_response:
-                    yield llm_response
-        else:
-            raw_response = await self.llm_client.aresponses(**responses_args)
-            llm_response = ark_response_to_generate_content_response(raw_response)
-            yield llm_response
+                parts = 0
+                try:
+                    async for part in response:
+                        if parts == 0:
+                            safe_info(
+                                logger,
+                                f"[llm-dispatch] aresponses first event model={model} "
+                                f"elapsed_ms={_elapsed_ms(request_start)}",
+                            )
+                        parts += 1
+                        capture.observe(part)
+                        recorder.observe(response_field(part, "response"))
+                        timing.observe_ark(part)
+                        llm_response = event_to_generate_content_response(
+                            event=part, is_partial=True, model_version=model
+                        )
+                        if llm_response:
+                            yield llm_response
+                finally:
+                    safe_info(
+                        logger,
+                        f"[llm-dispatch] aresponses stream end model={model} "
+                        f"parts={parts} elapsed_ms={_elapsed_ms(request_start)}",
+                    )
+                    close = getattr(response, "close", None)
+                    if close is not None:
+                        await close()
+            else:
+                request_start = time.monotonic()
+                raw_response = await self.llm_client.aresponses(**responses_args)
+                safe_info(
+                    logger,
+                    f"[llm-dispatch] aresponses response model={model} stream=False "
+                    f"elapsed_ms={_elapsed_ms(request_start)}",
+                )
+                capture.observe(raw_response)
+                recorder.observe(raw_response)
+                llm_response = ark_response_to_generate_content_response(raw_response)
+                yield llm_response
 
     @classmethod
     @override

@@ -16,12 +16,98 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import time
 
 from google.adk.tools import ToolContext
 from veadk.tools.skills_tools.session_path import get_session_path
-from veadk.utils.logger import get_logger
+from veadk.utils.logger import get_logger, safe_info, safe_warning
 
 logger = get_logger(__name__)
+_PROCESS_CLEANUP_TIMEOUT = 5.0
+
+
+def _elapsed_ms(start: float) -> float:
+    return round((time.monotonic() - start) * 1000.0, 3)
+
+
+def _safe_len(value) -> int:
+    return (
+        len(value)
+        if isinstance(value, (str, bytes, bytearray, list, tuple, dict, set))
+        else 0
+    )
+
+
+async def _run_command(command, working_dir, env, timeout):
+    process = None
+    completed = False
+    start = time.monotonic()
+    safe_info(
+        logger,
+        f"[tool-dispatch] _run_command spawn begin cwd={working_dir} timeout={timeout}",
+    )
+    spawning = asyncio.create_task(
+        asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=working_dir,
+            env=env,
+            start_new_session=os.name == "posix",
+        )
+    )
+    try:
+        try:
+            process = await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            # Cancellation can arrive after fork but before the Process is
+            # returned. Retain ownership so that its children are cleaned up.
+            process = await spawning
+            safe_warning(
+                logger,
+                f"[tool-dispatch] _run_command spawn cancelled "
+                f"pid={getattr(process, 'pid', None)} "
+                f"elapsed_ms={_elapsed_ms(start)}",
+            )
+            raise
+        safe_info(
+            logger,
+            f"[tool-dispatch] _run_command spawned pid={process.pid} "
+            f"elapsed_ms={_elapsed_ms(start)}",
+        )
+        communicate_start = time.monotonic()
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        completed = True
+        safe_info(
+            logger,
+            f"[tool-dispatch] _run_command communicate end pid={process.pid} "
+            f"returncode={process.returncode} "
+            f"elapsed_ms={_elapsed_ms(communicate_start)}",
+        )
+        return process.returncode, stdout, stderr
+    finally:
+        if process is not None and not completed:
+            safe_warning(
+                logger,
+                f"[tool-dispatch] _run_command cleanup kill pid={process.pid} "
+                f"elapsed_ms={_elapsed_ms(start)}",
+            )
+            try:
+                if os.name == "posix":
+                    # Do this even if the shell has exited: its descendants
+                    # can still hold stdout/stderr open and block communicate.
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), _PROCESS_CLEANUP_TIMEOUT)
+            except asyncio.TimeoutError:
+                # A detached descendant may keep a pipe open. Process has no
+                # public close API; release the local transports on this path.
+                process._transport.close()
 
 
 async def bash_tool(
@@ -39,9 +125,9 @@ async def bash_tool(
 
     Execute bash commands in the skills environment with local shell.
     Working Directory & Structure:
-    - Commands run in a temporary session directory: /tmp/veadk/{session_id}/
+    - Commands run in a temporary session directory: /home/gem/veadk_skills/sessions/{session_id}/
     - Working directory structure:
-        /tmp/veadk/{session_id}/
+        /home/gem/veadk_skills/sessions/{session_id}/
         ├── skills/     -> all skills are available here (read-only).
         ├── uploads/    -> staged user files (temporary)
         └── outputs/    -> generated files for return
@@ -61,6 +147,7 @@ async def bash_tool(
     Timeouts:
     - Default timeout is 600 seconds (10 minutes).
     - Adjust the 'timeout' parameter as needed for longer-running commands.
+    - Interrupted commands have up to 5 additional seconds for process cleanup.
 
     Args:
         command: Bash command to execute. Use && to chain commands.
@@ -72,11 +159,22 @@ async def bash_tool(
         The output of the bash command or error message.
     """
 
+    session_id = getattr(getattr(tool_context, "session", None), "id", "")
+    safe_info(
+        logger,
+        f"[tool-dispatch] bash_tool enter session_id={session_id} "
+        f"command_chars={_safe_len(command)} timeout={timeout}",
+    )
+
     if not command:
         return "Error: No command provided"
 
     try:
         # Get session working directory (initialized by SkillsPlugin)
+        safe_info(
+            logger,
+            f"[tool-dispatch] bash_tool path resolve begin session_id={session_id}",
+        )
         working_dir = get_session_path(session_id=tool_context.session.id)
         logger.info(f"Session working directory: {working_dir}")
 
@@ -102,29 +200,35 @@ async def bash_tool(
         # Execute with local bash shell
         local_bash_command = f"{command}"
 
-        process = await asyncio.create_subprocess_shell(
-            local_bash_command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=working_dir,
-            env=env,  # Pass the modified environment
+        safe_info(
+            logger,
+            f"[tool-dispatch] bash_tool subprocess begin session_id={session_id} "
+            f"command_chars={_safe_len(command)} timeout={timeout}",
         )
-
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=timeout
+            returncode, stdout, stderr = await _run_command(
+                local_bash_command, working_dir, env, timeout
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
+            safe_warning(
+                logger,
+                f"[tool-dispatch] bash_tool subprocess timeout "
+                f"session_id={session_id} timeout={timeout}",
+            )
             return f"Error: Command timed out after {timeout}s"
 
+        safe_info(
+            logger,
+            f"[tool-dispatch] bash_tool subprocess end session_id={session_id} "
+            f"returncode={returncode} stdout_chars={len(stdout or b'')} "
+            f"stderr_chars={len(stderr or b'')}",
+        )
         stdout_str = stdout.decode("utf-8", errors="replace") if stdout else ""
         stderr_str = stderr.decode("utf-8", errors="replace") if stderr else ""
 
         # Handle command failure
-        if process.returncode != 0:
-            error_msg = f"Command failed with exit code {process.returncode}"
+        if returncode != 0:
+            error_msg = f"Command failed with exit code {returncode}"
             if stderr_str:
                 error_msg += f":\n{stderr_str}"
             elif stdout_str:

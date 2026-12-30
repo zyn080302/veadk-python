@@ -30,29 +30,13 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
     ToolAttributesParams,
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
-from veadk.utils.logger import get_logger
+from veadk.tracing.telemetry import portal_metrics
+from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
 
 logger = get_logger(__name__)
 
-meter_uploader = None
-
-
-def init_global_meter_uploader_from_exporters(exporters):
-    """Initialize global meter_uploader from a list of exporters.
-
-    Args:
-        exporters: List of exporter instances to search for meter_uploader
-    """
-    global meter_uploader
-    for exporter in exporters:
-        if hasattr(exporter, "meter_uploader") and exporter.meter_uploader:
-            meter_uploader = exporter.meter_uploader
-            logger.debug(
-                "Global meter_uploader initialized from exporter: {}",
-                exporter.__class__.__name__,
-            )
-            break
+_LLM_REQUEST_EVENTS_RECORDED_ATTR = "_veadk_llm_request_events_recorded"
 
 
 def _upload_call_llm_metrics(
@@ -61,10 +45,10 @@ def _upload_call_llm_metrics(
     llm_request: LlmRequest,
     llm_response: LlmResponse,
 ) -> None:
-    """Upload LLM call metrics to configured meter uploaders.
+    """Record LLM call metrics through the global MeterProvider.
 
-    This function extracts meter uploaders from agent tracers and records
-    LLM call metrics including token usage, latency, and request/response details.
+    Recording is independent from exporter configuration. OpenTelemetry's
+    default proxy instruments remain no-op until a real provider is installed.
 
     Args:
         invocation_context: Context containing agent, session, and user information
@@ -72,18 +56,9 @@ def _upload_call_llm_metrics(
         llm_request: The request sent to the language model
         llm_response: The response received from the language model
     """
-    from veadk.agent import Agent
-
-    if isinstance(invocation_context.agent, Agent):
-        tracers = invocation_context.agent.tracers
-        for tracer in tracers:
-            for exporter in getattr(tracer, "exporters", []):
-                if getattr(exporter, "meter_uploader", None):
-                    global meter_uploader
-                    meter_uploader = exporter.meter_uploader
-                    exporter.meter_uploader.record_call_llm(
-                        invocation_context, event_id, llm_request, llm_response
-                    )
+    portal_metrics.portal_metric_recorder.record_call_llm(
+        invocation_context, event_id, llm_request, llm_response
+    )
 
 
 def _upload_tool_call_metrics(
@@ -91,7 +66,7 @@ def _upload_tool_call_metrics(
     args: dict[str, Any],
     function_response_event: Event,
 ):
-    """Upload tool call metrics to the global meter uploader.
+    """Record tool call metrics through the global MeterProvider.
 
     Records tool execution metrics including function name, arguments,
     execution time, and response details for observability and debugging.
@@ -101,16 +76,10 @@ def _upload_tool_call_metrics(
         args: Arguments passed to the tool function
         function_response_event: Event containing the tool's response data
 
-    Note:
-        - Requires global meter_uploader to be initialized
     """
-    global meter_uploader
-    if meter_uploader:
-        meter_uploader.record_tool_call(tool, args, function_response_event)
-    else:
-        logger.debug(
-            "Meter uploader is not initialized yet. Skip recording tool call metrics."
-        )
+    portal_metrics.portal_metric_recorder.record_tool_call(
+        tool, args, function_response_event
+    )
 
 
 def _set_agent_input_attribute(
@@ -212,10 +181,28 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
 
     content = llm_response.content
     if content and content.parts:
+        output_parts = []
+        for part in content.parts:
+            if not part.text:
+                output_parts = []
+                break
+            output_parts.append(
+                {
+                    "type": "reasoning" if getattr(part, "thought", False) else "text",
+                    "content": part.text,
+                }
+            )
+
+        output = (
+            {"messages": [{"role": content.role, "parts": output_parts}]}
+            if output_parts
+            else content.model_dump(exclude_none=True)
+        )
+
         # set gen_ai.output attribute required by APMPlus
         span.set_attribute(
             "gen_ai.output",
-            safe_json_serialize(content.model_dump(exclude_none=True)),
+            safe_json_serialize(output),
         )
 
         for idx, part in enumerate(content.parts):
@@ -258,7 +245,9 @@ def set_common_attributes_on_model_span(
         invocation_span: Span = get_value("invocation_span_instance")  # type: ignore
         agent_run_span: Span = get_value("agent_run_span_instance")  # type: ignore
 
-        if invocation_span and invocation_span.name.startswith("invocation"):
+        if invocation_span and invocation_span.name.startswith(
+            ("invocation", "invoke_workflow")
+        ):
             _set_agent_input_attribute(invocation_span, invocation_context)
             _set_agent_output_attribute(invocation_span, llm_response)
             for attr_name, attr_extractor in common_attributes.items():
@@ -299,8 +288,10 @@ def set_common_attributes_on_model_span(
         for attr_name, attr_extractor in common_attributes.items():
             value = attr_extractor(**kwargs)
             current_span.set_attribute(attr_name, value)
-    except Exception as e:
-        logger.error(f"Failed to set common attributes for spans: {e}")
+    except Exception as exc:
+        safe_warning(
+            logger, "Failed to record common model attributes (%s)", type(exc).__name__
+        )
 
 
 def set_common_attributes_on_tool_span(current_span: _Span) -> None:
@@ -315,15 +306,26 @@ def set_common_attributes_on_tool_span(current_span: _Span) -> None:
     common_attributes = ATTRIBUTES.get("common", {})
 
     invocation_span: Span = get_value("invocation_span_instance")  # type: ignore
+    invocation_span_name = getattr(invocation_span, "name", "")
+    invocation_span_attributes = getattr(invocation_span, "attributes", None) or {}
 
     for attr_name in common_attributes.keys():
         if (
             invocation_span
-            and invocation_span.name.startswith("invocation")
-            and invocation_span.attributes
-            and attr_name in invocation_span.attributes
+            and invocation_span_name.startswith(("invocation", "invoke_workflow"))
+            and attr_name in invocation_span_attributes
         ):
-            current_span.set_attribute(attr_name, invocation_span.attributes[attr_name])
+            try:
+                current_span.set_attribute(
+                    attr_name, invocation_span_attributes[attr_name]
+                )
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
 
 
 def trace_tool_call(
@@ -351,18 +353,36 @@ def trace_tool_call(
         args: Dictionary of arguments passed to the tool function
         function_response_event: Event containing the tool's execution response
     """
-    span = trace.get_current_span()
+    # ADK calls this hook in a finally block. Keep the tool result or exception
+    # intact even if one of the telemetry signals fails.
+    try:
+        from veadk.skills.telemetry import record_adk_load
 
-    set_common_attributes_on_tool_span(current_span=span)  # type: ignore
+        record_adk_load(tool, function_response_event)
+        span = trace.get_current_span()
+        set_common_attributes_on_tool_span(current_span=span)  # type: ignore
 
-    tool_attributes_mapping = get_attributes("tool")
-    params = ToolAttributesParams(tool, args, function_response_event)
+        tool_attributes_mapping = get_attributes("tool")
+        params = ToolAttributesParams(tool, args, function_response_event)
 
-    for attr_name, attr_extractor in tool_attributes_mapping.items():
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
+        for attr_name, attr_extractor in tool_attributes_mapping.items():
+            try:
+                response: ExtractorResponse = attr_extractor(params)
+                ExtractorResponse.update_span(span, attr_name, response)
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool span (%s)", type(exc).__name__)
 
-    _upload_tool_call_metrics(tool, args, function_response_event)
+    try:
+        _upload_tool_call_metrics(tool, args, function_response_event)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool metrics (%s)", type(exc).__name__)
 
 
 def trace_call_llm(
@@ -370,6 +390,7 @@ def trace_call_llm(
     event_id: str,
     llm_request: LlmRequest,
     llm_response: LlmResponse,
+    span: Span | None = None,
     *args,
     **kwargs,
 ) -> None:
@@ -393,8 +414,34 @@ def trace_call_llm(
         event_id: Unique identifier for this LLM call event
         llm_request: The request object sent to the language model
         llm_response: The response object received from the language model
+        span: The owning call_llm span supplied by newer ADK releases
     """
-    span: Span = trace.get_current_span()  # type: ignore
+    # ADK can call this hook while unwinding an interrupted stream.
+    try:
+        _record_llm_span(invocation_context, event_id, llm_request, llm_response, span)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM span (%s)", type(exc).__name__)
+
+    try:
+        _upload_call_llm_metrics(
+            invocation_context, event_id, llm_request, llm_response
+        )
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM metrics (%s)", type(exc).__name__)
+
+
+def _record_llm_span(
+    invocation_context: InvocationContext,
+    event_id: str,
+    llm_request: LlmRequest,
+    llm_response: LlmResponse,
+    span: Span | None,
+) -> None:
+    # Newer ADK releases pass the owning ``call_llm`` span explicitly because
+    # the current span is the nested model-instrumentation span at this point.
+    # Older ADK releases only pass the original four arguments.
+    if span is None:
+        span = trace.get_current_span()  # type: ignore
 
     from veadk.agent import Agent
 
@@ -434,10 +481,25 @@ def trace_call_llm(
     )
 
     for attr_name, attr_extractor in llm_attributes_mapping.items():
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
+        if attr_name == "gen_ai.messages" and getattr(
+            span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False
+        ):
+            continue
 
-    _upload_call_llm_metrics(invocation_context, event_id, llm_request, llm_response)
+        try:
+            response: ExtractorResponse = attr_extractor(params)
+            if attr_name == "gen_ai.messages":
+                # Extraction can be retried, but a failed batch write may have
+                # already appended events. Never replay it on a later chunk.
+                setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
+            ExtractorResponse.update_span(span, attr_name, response)
+        except Exception as exc:
+            safe_warning(
+                logger,
+                "Failed to record LLM span attribute %s (%s)",
+                attr_name,
+                type(exc).__name__,
+            )
 
 
 # Do not modify this function

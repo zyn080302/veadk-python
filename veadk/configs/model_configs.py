@@ -18,6 +18,7 @@ from functools import cached_property
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from veadk.auth.veauth.ark_veauth import get_ark_token
+from veadk.configs.model_api_key import resolve_model_api_key
 from veadk.auth.veauth.speech_veauth import get_speech_token
 from veadk.consts import (
     DEFAULT_MODEL_AGENT_API_BASE,
@@ -40,9 +41,17 @@ class ModelConfig(BaseSettings):
     api_base: str = DEFAULT_MODEL_AGENT_API_BASE
     """The api base of the model for agent reasoning."""
 
+    api_key_name: str = ""
+    """Name of the ARK API key to use (env MODEL_AGENT_API_KEY_NAME). When set
+    and no explicit MODEL_AGENT_API_KEY is provided, the key value is resolved by
+    name at runtime instead of defaulting to the first key in the account."""
+
     @cached_property
     def api_key(self) -> str:
-        return os.getenv("MODEL_AGENT_API_KEY") or get_ark_token()
+        return resolve_model_api_key(
+            api_key_name=self.api_key_name,
+            use_settings_fallback=False,
+        )
 
 
 class EmbeddingModelConfig(BaseSettings):

@@ -137,7 +137,31 @@ def set_envs(config_yaml_path: str, env_from_dotenv: dict = None) -> tuple[dict,
     with open(config_yaml_path, "r", encoding="utf-8") as yaml_file:
         config_dict = safe_load(yaml_file)
 
-    flatten_config_dict = flatten_dict(config_dict)
+    # Structured feature and shared connection blocks stay local to each
+    # consumer; exporting them would leak configuration into later agents.
+    env_config_dict = config_dict
+    if isinstance(config_dict, dict):
+        tool_config = config_dict.get("tool")
+        has_tool_block = (
+            isinstance(tool_config, dict) and "content_safety" in tool_config
+        )
+        has_root_block = any(
+            key in config_dict
+            for key in ("content_safety", "query_routing", "decision")
+        )
+        if has_tool_block or has_root_block:
+            env_config_dict = dict(config_dict)
+            if has_tool_block:
+                remaining_tool = dict(tool_config)
+                remaining_tool.pop("content_safety", None)
+                if remaining_tool:
+                    env_config_dict["tool"] = remaining_tool
+                else:
+                    env_config_dict.pop("tool", None)
+            for key in ("content_safety", "query_routing", "decision"):
+                env_config_dict.pop(key, None)
+
+    flatten_config_dict = flatten_dict(env_config_dict)
     config_upper_map = {k.upper(): v for k, v in flatten_config_dict.items()}
     all_keys = {k.upper() for k in flatten_config_dict.keys()} | set(
         env_from_dotenv.keys() if env_from_dotenv else []

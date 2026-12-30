@@ -21,7 +21,6 @@ from urllib.parse import urlparse
 
 from veadk.consts import DEFAULT_TOS_BUCKET_NAME
 from veadk.utils.logger import get_logger
-from veadk.utils.misc import getenv
 
 if TYPE_CHECKING:
     pass
@@ -38,11 +37,11 @@ class VeTOS:
         sk: str = "",
         session_token: str = "",
         region: str = "",
-        bucket_name: str = DEFAULT_TOS_BUCKET_NAME,
+        bucket_name: str = "",
     ) -> None:
         self.ak = ak if ak else os.getenv("VOLCENGINE_ACCESS_KEY", "")
         self.sk = sk if sk else os.getenv("VOLCENGINE_SECRET_KEY", "")
-        self.session_token = session_token
+        self.session_token = session_token or os.getenv("VOLCENGINE_SESSION_TOKEN", "")
 
         # get provider from env
         provider = (os.getenv("CLOUD_PROVIDER") or "").lower()
@@ -57,11 +56,18 @@ class VeTOS:
 
         self.region = region
         if not self.region:
-            self.region = (
-                os.getenv("REGION")
-                or os.getenv("DATABASE_TOS_REGION")
-                or default_region
-            )
+            if provider == "byteplus":
+                self.region = (
+                    os.getenv("REGION")
+                    or os.getenv("DATABASE_TOS_REGION")
+                    or default_region
+                )
+            else:
+                self.region = (
+                    os.getenv("DATABASE_TOS_REGION")
+                    or os.getenv("REGION")
+                    or default_region
+                )
 
         logger.info(
             f"TOS client ready: region={self.region}, endpoint=tos-{self.region}.{self.sld}.com"
@@ -75,7 +81,7 @@ class VeTOS:
             )
 
         self.bucket_name = (
-            bucket_name if bucket_name else getenv("", DEFAULT_TOS_BUCKET_NAME)
+            bucket_name or os.getenv("DATABASE_TOS_BUCKET") or DEFAULT_TOS_BUCKET_NAME
         )
         self._tos_module = None
 
@@ -454,7 +460,7 @@ class VeTOS:
         bucket_name: str = "",
         object_key: str = "",
         metadata: dict | None = None,
-    ) -> None:
+    ) -> bool:
         """Asynchronously upload byte data to TOS bucket
 
         Args:
@@ -462,13 +468,16 @@ class VeTOS:
             bucket_name: TOS bucket name
             object_key: Object key, auto-generated if None
             metadata: Metadata to associate with the object
+
+        Returns:
+            ``True`` when the object was uploaded, otherwise ``False``.
         """
         bucket_name = self._check_bucket_name(bucket_name)
         if not object_key:
             object_key = self._build_object_key_for_bytes()
         # Use common function to check client and bucket
         if not self._ensure_client_and_bucket(bucket_name):
-            return
+            return False
         try:
             # Use asyncio.to_thread to execute blocking TOS operations in thread
             await asyncio.to_thread(
@@ -479,10 +488,10 @@ class VeTOS:
                 meta=metadata,
             )
             logger.debug(f"Async upload success, object_key: {object_key}")
-            return
+            return True
         except Exception as e:
             logger.error(f"Async upload failed: {e}")
-            return
+            return False
 
     def upload_file(
         self,
@@ -702,7 +711,15 @@ class VeTOS:
             logger.error(f"Async upload directory failed: {str(e)}")
             raise
 
-    def download(self, bucket_name: str, object_key: str, save_path: str) -> bool:
+    def download(
+        self,
+        bucket_name: str,
+        object_key: str,
+        save_path: str,
+        *,
+        raise_on_error: bool = False,
+        max_bytes: int | None = None,
+    ) -> bool:
         """download object from TOS"""
         bucket_name = self._check_bucket_name(bucket_name)
 
@@ -717,7 +734,13 @@ class VeTOS:
                 os.makedirs(save_dir, exist_ok=True)
 
             with open(save_path, "wb") as f:
+                downloaded_bytes = 0
                 for chunk in object_stream:
+                    downloaded_bytes += len(chunk)
+                    if max_bytes is not None and downloaded_bytes > max_bytes:
+                        raise ValueError(
+                            f"TOS object exceeds download byte limit: {object_key}"
+                        )
                     f.write(chunk)
 
             logger.debug(f"Image download success, saved to: {save_path}")
@@ -725,10 +748,19 @@ class VeTOS:
 
         except Exception as e:
             logger.error(f"Image download failed: {str(e)}")
+            if raise_on_error:
+                raise
             return False
 
     def download_directory(
-        self, bucket_name: str, prefix: str, local_dir: str = "/tmp"
+        self,
+        bucket_name: str,
+        prefix: str,
+        local_dir: str = "/tmp",
+        *,
+        raise_on_error: bool = False,
+        max_files: int | None = None,
+        max_bytes: int | None = None,
     ) -> bool:
         """Download entire directory from TOS bucket to local directory
 
@@ -736,6 +768,9 @@ class VeTOS:
             bucket_name: TOS bucket name
             prefix: Directory prefix in TOS (e.g., "skills/pdf/")
             local_dir: Local directory path to save files
+            raise_on_error: Whether to propagate TOS/list/download errors.
+            max_files: Optional maximum number of files to download.
+            max_bytes: Optional maximum total bytes to download.
 
         Returns:
             bool: True if download succeeds, False otherwise
@@ -753,11 +788,15 @@ class VeTOS:
 
             # Create local directory if not exists
             os.makedirs(local_dir, exist_ok=True)
+            local_root = os.path.realpath(local_dir)
 
             # List all objects with the prefix
             is_truncated = True
             next_continuation_token = ""
             downloaded_count = 0
+            planned_count = 0
+            planned_bytes = 0
+            downloaded_bytes = 0
 
             while is_truncated:
                 out = self._client.list_objects_type2(
@@ -776,9 +815,35 @@ class VeTOS:
                     if object_key.endswith("/"):
                         continue
 
+                    planned_count += 1
+                    if max_files is not None and planned_count > max_files:
+                        raise ValueError(
+                            f"TOS directory exceeds file count limit: {prefix}"
+                        )
+                    object_size = getattr(content, "size", None)
+                    object_size_int = int(object_size) if object_size is not None else 0
+                    if max_bytes is not None and object_size is not None:
+                        planned_bytes += object_size_int
+                        if planned_bytes > max_bytes:
+                            raise ValueError(
+                                f"TOS directory exceeds byte limit: {prefix}"
+                            )
+
                     # Calculate relative path and local file path
                     relative_path = object_key[len(prefix) :]
                     local_file_path = os.path.join(local_dir, relative_path)
+                    real_file_path = os.path.realpath(local_file_path)
+                    if not (
+                        real_file_path == local_root
+                        or real_file_path.startswith(local_root + os.sep)
+                    ):
+                        message = (
+                            f"Unsafe object key escapes target directory: {object_key}"
+                        )
+                        logger.error(message)
+                        if raise_on_error:
+                            raise ValueError(message)
+                        return False
 
                     # Create subdirectories if needed
                     local_file_dir = os.path.dirname(local_file_path)
@@ -786,7 +851,16 @@ class VeTOS:
                         os.makedirs(local_file_dir, exist_ok=True)
 
                     # Download the file
-                    if self.download(bucket_name, object_key, local_file_path):
+                    if self.download(
+                        bucket_name,
+                        object_key,
+                        local_file_path,
+                        raise_on_error=raise_on_error,
+                        max_bytes=(
+                            None if max_bytes is None else max_bytes - downloaded_bytes
+                        ),
+                    ):
+                        downloaded_bytes += os.path.getsize(local_file_path)
                         downloaded_count += 1
                         logger.debug(f"Downloaded: {object_key} -> {local_file_path}")
                     else:
@@ -799,6 +873,8 @@ class VeTOS:
 
         except Exception as e:
             logger.error(f"Failed to download directory: {str(e)}")
+            if raise_on_error:
+                raise
             return False
 
     def close(self):
