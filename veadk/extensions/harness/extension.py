@@ -231,9 +231,11 @@ class HarnessExtension:
     def close(self) -> None:
         """Stop the managed Sidecar before the application process exits."""
 
-        self.sidecar.close()
-        if self.long_task_plugin is not None:
-            self.long_task_plugin.close_store()
+        try:
+            self.sidecar.close()
+        finally:
+            if self.long_task_plugin is not None:
+                self.long_task_plugin.close_store()
 
     def __enter__(self) -> Self:
         return self

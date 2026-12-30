@@ -1,3 +1,17 @@
+# Copyright (c) 2025 Beijing Volcano Engine Technology Co., Ltd. and/or its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """ADK lifecycle adapter over the independently distributed task authority."""
 
 from __future__ import annotations
@@ -92,6 +106,9 @@ class LongTaskPlugin(BasePlugin):
         self.lifecycle = self.core.LifecycleService(store)
         self._bindings = {}
         self._live_attempts = set()
+        self._pending_io = set()
+        self._close_requested = False
+        self._material_failures = set()
         self._closed = False
 
     def _key(self, app, session):
@@ -118,6 +135,12 @@ class LongTaskPlugin(BasePlugin):
     def _ensure_binding(self, context):
         binding = self._bindings.get(context.invocation_id)
         if binding is not None:
+            if (binding.identity, binding.app, binding.session) != (
+                self._identity(context.user_id),
+                context.session.app_name,
+                context.session.id,
+            ):
+                raise self.core.ContractError(self.core.ErrorCode.FORBIDDEN)
             return binding
         identity = self._identity(context.user_id)
         app, session = context.session.app_name, context.session.id
@@ -192,6 +215,7 @@ class LongTaskPlugin(BasePlugin):
         reserve,
         operation_id=None,
         agent_name=None,
+        max_output_tokens=None,
     ):
         c = self.core
         task = self.refresh(binding)
@@ -224,7 +248,13 @@ class LongTaskPlugin(BasePlugin):
             _fingerprint([name, payload]),
             kind=c.OperationKind(kind),
             request_timeout_seconds=self.config.request_timeout_seconds,
-            max_output_tokens=self.config.max_output_tokens if kind == "model" else 0,
+            max_output_tokens=(
+                self.config.max_output_tokens
+                if max_output_tokens is None
+                else max_output_tokens
+            )
+            if kind == "model"
+            else 0,
         )
         permit = self.service.prepare(
             binding.identity,
@@ -333,16 +363,22 @@ class LongTaskPlugin(BasePlugin):
             or agent.name in self.config.selected_agent_names
         )
         if isinstance(agent, LlmAgent) and selected:
-            if not isinstance(agent.model, LongTaskModel):
+            if (
+                not isinstance(agent.model, LongTaskModel)
+                or agent.model.plugin is not self
+            ):
+                delegate = agent.canonical_model
+                if isinstance(delegate, LongTaskModel):
+                    delegate = delegate.delegate
                 agent.model = LongTaskModel(
-                    model=agent.canonical_model.model,
-                    delegate=agent.canonical_model,
-                    plugin=self,
+                    model=delegate.model, delegate=delegate, plugin=self
                 )
             wrapped = []
             for tool in agent.tools:
                 if isinstance(tool, (LongTaskTool, LongTaskToolset)):
-                    wrapped.append(tool)
+                    wrapped.append(
+                        tool if tool.plugin is self else type(tool)(tool.delegate, self)
+                    )
                 elif isinstance(tool, BaseTool) or callable(tool):
                     wrapped.append(
                         LongTaskTool(
@@ -365,7 +401,8 @@ class LongTaskPlugin(BasePlugin):
 
     async def before_run_callback(self, *, invocation_context):
         binding = self._ensure_binding(invocation_context)
-        self.bind_agent(invocation_context.agent)
+        if invocation_context.agent is not None:
+            self.bind_agent(invocation_context.agent)
         _ACTIVE.set((self, binding))
 
     async def before_model_callback(self, *, callback_context, llm_request):
@@ -384,7 +421,21 @@ class LongTaskPlugin(BasePlugin):
             binding = self._ensure_binding(invocation_context)
             text = _visible_text(event.content)
             if text:
-                self.save_text(binding, text, "assistant")
+                try:
+                    self.save_text(binding, text, "assistant")
+                except self.core.ContractError as error:
+                    if error.code != self.core.ErrorCode.STORAGE:
+                        raise
+                    # The already-confirmed answer still goes to native
+                    # history/delivery; an auxiliary write is not acceptance.
+                    self._material_failures.add(
+                        (
+                            binding.identity,
+                            binding.app,
+                            binding.session,
+                            binding.invocation_id,
+                        )
+                    )
 
     async def on_run_error_callback(self, *, invocation_context, error):
         if isinstance(error, asyncio.CancelledError):
@@ -523,6 +574,10 @@ class LongTaskPlugin(BasePlugin):
                     self.core.AttemptState.PREPARED,
                     self.core.AttemptState.CANCELLED,
                 )
+                and not (
+                    a.receipt is not None
+                    and a.receipt.result_ref == "not-dispatched:" + a.permit.attempt_id
+                )
             ]
         except self.core.ContractError as error:
             if error.code != self.core.ErrorCode.NOT_FOUND:
@@ -533,12 +588,24 @@ class LongTaskPlugin(BasePlugin):
             in (self.core.AttemptState.UNKNOWN, self.core.AttemptState.DISPATCHING)
             for a in attempts
         )
+        material_failed = (
+            self._identity(user_id),
+            app_name,
+            session_id,
+            invocation_id,
+        ) in self._material_failures
         return {
-            "status": "degraded" if unknown else "applied" if attempts else "enabled",
+            "status": "degraded"
+            if unknown or material_failed
+            else "applied"
+            if attempts
+            else "enabled",
             "enabled": True,
             "applied": bool(attempts),
-            "degraded": unknown,
-            "reason": "needs_reconciliation"
+            "degraded": unknown or material_failed,
+            "reason": "material_storage_unavailable"
+            if material_failed
+            else "needs_reconciliation"
             if unknown
             else "dispatched"
             if attempts
@@ -552,6 +619,9 @@ class LongTaskPlugin(BasePlugin):
         }
 
     def close_store(self):
+        self._close_requested = True
+        if self._pending_io:
+            return  # Late sender completion may still need its host resources.
         if self._owns_store and not self._closed:
             self.store.close()
             self._closed = True

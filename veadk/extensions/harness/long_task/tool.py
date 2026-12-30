@@ -1,3 +1,17 @@
+# Copyright (c) 2025 Beijing Volcano Engine Technology Co., Ltd. and/or its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tool execution adapter: uncertain side effects never become retry permission."""
 
 from __future__ import annotations
@@ -8,6 +22,8 @@ import time
 
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.base_toolset import BaseToolset
+
+from .model import _bounded
 
 
 class LongTaskTool(BaseTool):
@@ -34,6 +50,7 @@ class LongTaskTool(BaseTool):
                 "Tool used outside an authenticated long-task invocation"
             )
         c = plugin.core
+        end = time.monotonic() + plugin.config.request_timeout_seconds
         operation_id = "tool-" + str(tool_context.function_call_id)
         operation, permit = plugin.prepare(
             binding,
@@ -46,11 +63,24 @@ class LongTaskTool(BaseTool):
         )
         task = plugin.refresh(binding)
         remaining = min(
-            plugin.config.request_timeout_seconds, task.spec.deadline_at - time.time()
+            end - time.monotonic(),
+            task.spec.deadline_at - time.time(),
+            permit.expires_at - time.time(),
         )
+        if remaining <= 0:
+            plugin.report(
+                binding,
+                operation,
+                permit,
+                outcome=c.Outcome.FAILURE,
+                effect=c.Effect.NONE,
+                usage=permit.reserve,
+                result_ref="not-dispatched:" + permit.attempt_id,
+            )
+            raise TimeoutError(
+                "Task or request deadline exceeded before tool execution"
+            )
         try:
-            if remaining <= 0:
-                raise TimeoutError("Task deadline exceeded before tool execution")
             func = getattr(self.delegate, "func", None)
             if func is not None and not inspect.iscoroutinefunction(func):
                 # A cancelled worker thread can still finish a side effect;
@@ -62,7 +92,7 @@ class LongTaskTool(BaseTool):
                 )
             else:
                 call = self.delegate.run_async(args=args, tool_context=tool_context)
-            result = await asyncio.wait_for(call, remaining)
+            result = await _bounded(call, remaining, plugin)
         except BaseException as error:
             plugin.report(
                 binding,
@@ -103,11 +133,20 @@ class LongTaskToolset(BaseToolset):
         self.delegate, self.plugin = delegate, plugin
 
     async def get_tools(self, readonly_context=None):
-        remaining = self.plugin.config.request_timeout_seconds
-        tools = await asyncio.wait_for(
-            self.delegate.get_tools_with_prefix(readonly_context), remaining
+        end = time.monotonic() + self.plugin.config.request_timeout_seconds
+        binding = self.plugin.current()
+        task = self.plugin.refresh(binding)
+        if task.cancel_requested:
+            raise self.plugin.core.ContractError(self.plugin.core.ErrorCode.STOPPED)
+        remaining = min(end - time.monotonic(), task.spec.deadline_at - time.time())
+        if remaining <= 0:
+            raise TimeoutError("Task deadline exceeded before tool discovery")
+        tools = await _bounded(
+            self.delegate.get_tools_with_prefix(readonly_context),
+            remaining,
+            self.plugin,
         )
         return [LongTaskTool(tool, self.plugin) for tool in tools]
 
     async def close(self):
-        await asyncio.wait_for(self.delegate.close(), 5)
+        await _bounded(self.delegate.close(), 5, self.plugin)

@@ -1,3 +1,17 @@
+# Copyright (c) 2025 Beijing Volcano Engine Technology Co., Ltd. and/or its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Native ADK Runner + loopback HTTP provider + real tools; no cloud model."""
 
 from __future__ import annotations
@@ -18,6 +32,13 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from veadk.extensions.harness import HarnessExtension, LongTaskConfig
+
+
+# The dedicated artifact-bound gate requires this optional distribution.
+pytest.importorskip(
+    "long_task_core",
+    reason="Independent long-task core is not installed; optional integration not verified",
+)
 
 
 class LocalProvider(BaseLlm):
@@ -634,3 +655,354 @@ async def test_litellm_actual_outgoing_cap_and_retry_boundary(tmp_path, provider
         for request in provider["requests"]
     )
     ext.close()
+
+
+@pytest.mark.asyncio
+async def test_material_storage_failure_does_not_drop_confirmed_answer(
+    tmp_path, provider
+):
+    import sqlite3
+    from google.adk.plugins.base_plugin import BasePlugin
+
+    ext = extension(tmp_path)
+
+    class FailMaterialWrites(BasePlugin):
+        def __init__(self):
+            super().__init__(name="controlled_material_failure")
+
+        async def after_model_callback(self, *, callback_context, llm_response):
+            # Actual SQLite IO fails only at the auxiliary material write;
+            # model permission and receipt transactions have already succeeded.
+            ext.long_task_plugin.store._db.set_authorizer(
+                lambda action, table, *_args: sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_INSERT and table == "materials"
+                else sqlite3.SQLITE_OK
+            )
+
+    provider["responses"] = [
+        (200, [text_response("Confirmed answer must remain deliverable.")])
+    ]
+    sessions = InMemorySessionService()
+    await sessions.create_session(
+        app_name="test_app", user_id="user", session_id="session"
+    )
+    runner = Runner(
+        app=App(
+            name="test_app",
+            root_agent=LlmAgent(
+                name="worker",
+                model=LocalProvider(
+                    model="controlled-provider", endpoint=provider["endpoint"]
+                ),
+            ),
+            plugins=[*ext.plugins(), FailMaterialWrites()],
+        ),
+        session_service=sessions,
+    )
+    try:
+        events = await run(runner)
+        assert (
+            events[-1].content.parts[0].text
+            == "Confirmed answer must remain deliverable."
+        )
+        status = ext.long_task_plugin.receipt_status(
+            user_id="user",
+            app_name="test_app",
+            session_id="session",
+            invocation_id=events[-1].invocation_id,
+            agent_name="worker",
+        )
+        assert status["status"] == "degraded"
+        assert status["reason"] == "material_storage_unavailable"
+        assert status["physical_model_calls"] == 1
+    finally:
+        ext.long_task_plugin.store._db.set_authorizer(None)
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_uncooperative_tool_cancel_remains_unknown_until_actual_exit(
+    tmp_path, provider
+):
+    started, release = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def write_artifact(value: str) -> dict:
+        """Simulate an operation that acknowledges cancellation late."""
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        writes.append(value)
+        return {"written": value}
+
+    provider["responses"] = [(200, [tool_response()])]
+    ext = extension(tmp_path)
+    runner = await runner_for(ext, provider, [write_artifact])
+    running = asyncio.create_task(run(runner))
+    await asyncio.wait_for(started.wait(), 5)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 1)
+    assert any(a.receipt.outcome.value == "unknown" for a in receipts(ext))
+    assert ext.long_task_plugin._pending_io
+    ext.close()
+    assert not ext.long_task_plugin._closed
+    release.set()
+    for _ in range(100):
+        if not ext.long_task_plugin._pending_io:
+            break
+        await asyncio.sleep(0.01)
+    assert writes == ["verified"]
+    assert not ext.long_task_plugin._pending_io
+    assert ext.long_task_plugin._closed
+
+
+@pytest.mark.asyncio
+async def test_sender_storage_failure_prevents_actual_dispatch(tmp_path, provider):
+    import sqlite3
+
+    ext = extension(tmp_path)
+    ext.long_task_plugin.store._db.set_authorizer(
+        lambda action, table, *_args: sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_INSERT and table == "attempts"
+        else sqlite3.SQLITE_OK
+    )
+    try:
+        with pytest.raises(Exception, match="store_unavailable"):
+            await run(await runner_for(ext, provider))
+        assert provider["requests"] == []
+    finally:
+        ext.long_task_plugin.store._db.set_authorizer(None)
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_progress_does_not_extend_total_deadline(tmp_path, provider):
+    provider["responses"] = [
+        (
+            200,
+            [
+                {
+                    "partial": True,
+                    "content": {"role": "model", "parts": [{"text": "partial"}]},
+                    "delay": 0.2,
+                }
+                for _ in range(20)
+            ],
+        )
+    ]
+    ext = extension(tmp_path, request_timeout_seconds=2, idle_timeout_seconds=1)
+    with pytest.raises((TimeoutError, RuntimeError)):
+        await run(await runner_for(ext, provider))
+    assert len(provider["requests"]) == 1
+    assert all(a.receipt.outcome.value != "success" for a in receipts(ext))
+    ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_retry_wait_stays_cancelled(tmp_path, provider):
+    provider["responses"] = [(503, [])]
+    ext = extension(tmp_path)
+    runner = await runner_for(ext, provider)
+    running = asyncio.create_task(run(runner))
+    for _ in range(100):
+        if provider["requests"]:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    with pytest.raises(Exception, match="task_stopped"):
+        await run(runner)
+    assert len(provider["requests"]) == 1
+    ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepare_delay", [1.1, 2.1])
+async def test_permit_io_does_not_refresh_original_deadline(
+    tmp_path, provider, monkeypatch, prepare_delay
+):
+    import time
+
+    provider["responses"] = [(200, [text_response(delay=1.1)])]
+    ext = extension(
+        tmp_path,
+        task_timeout_seconds=2,
+        request_timeout_seconds=2,
+        idle_timeout_seconds=2,
+        max_model_attempts=1,
+    )
+    original = ext.long_task_plugin.prepare
+
+    def delayed_prepare(*args, **kwargs):
+        result = original(*args, **kwargs)
+        time.sleep(prepare_delay)
+        return result
+
+    monkeypatch.setattr(ext.long_task_plugin, "prepare", delayed_prepare)
+    try:
+        with pytest.raises(
+            (TimeoutError, RuntimeError, ext.long_task_plugin.core.ContractError)
+        ):
+            await run(await runner_for(ext, provider))
+        if prepare_delay < 2:
+            assert len(provider["requests"]) == 1
+            timeout = provider["requests"][0]["config"]["http_options"]["timeout"]
+            assert 0 < timeout <= 900
+        else:
+            assert provider["requests"] == []
+            attempts = receipts(ext)
+            assert len(attempts) == 1
+            assert attempts[0].receipt.effect.value == "none"
+            assert attempts[0].receipt.result_ref == (
+                "not-dispatched:" + attempts[0].permit.attempt_id
+            )
+            binding = next(iter(ext.long_task_plugin._bindings.values()))
+            status = ext.long_task_plugin.receipt_status(
+                user_id="user",
+                app_name="test_app",
+                session_id="session",
+                invocation_id=binding.invocation_id,
+                agent_name="worker",
+            )
+            assert status["physical_model_calls"] == 0
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepare_delay", [1.1, 2.1])
+async def test_tool_permit_io_consumes_request_deadline(
+    tmp_path, provider, monkeypatch, prepare_delay
+):
+    import time
+
+    started, completed = [], []
+
+    async def write_artifact(value: str):
+        started.append(value)
+        await asyncio.sleep(1.1)
+        completed.append(value)
+        return {"written": value}
+
+    provider["responses"] = [(200, [tool_response()]), (200, [text_response()])]
+    ext = extension(
+        tmp_path,
+        task_timeout_seconds=8,
+        request_timeout_seconds=2,
+        idle_timeout_seconds=2,
+    )
+    original = ext.long_task_plugin.prepare
+
+    def delayed_prepare(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if kwargs["kind"] == "tool":
+            time.sleep(prepare_delay)
+        return result
+
+    monkeypatch.setattr(ext.long_task_plugin, "prepare", delayed_prepare)
+    try:
+        with pytest.raises(
+            (TimeoutError, RuntimeError, ext.long_task_plugin.core.ContractError)
+        ):
+            await run(await runner_for(ext, provider, [write_artifact]))
+        assert completed == []
+        assert started == (["verified"] if prepare_delay < 2 else [])
+        if prepare_delay > 2:
+            tool_attempt = next(
+                a for a in receipts(ext) if a.operation.kind.value == "tool"
+            )
+            assert tool_attempt.receipt.effect.value == "none"
+            assert tool_attempt.receipt.result_ref.startswith("not-dispatched:")
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_discovery_honors_remaining_root_deadline(tmp_path, provider):
+    import time
+    from google.adk.tools.base_toolset import BaseToolset
+
+    class SlowToolset(BaseToolset):
+        started = None
+        completed = False
+
+        async def get_tools(self, readonly_context=None):
+            self.started = time.monotonic()
+            await asyncio.sleep(5)
+            self.completed = True
+            return []
+
+        async def close(self):
+            pass
+
+    tools = SlowToolset()
+    ext = extension(
+        tmp_path,
+        task_timeout_seconds=1,
+        request_timeout_seconds=3,
+        idle_timeout_seconds=3,
+    )
+    try:
+        with pytest.raises((TimeoutError, RuntimeError)):
+            await run(await runner_for(ext, provider, [tools]))
+        assert tools.started is not None
+        assert time.monotonic() - tools.started < 2
+        assert not tools.completed
+        assert provider["requests"] == []
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_native_workflow_protects_only_selected_nodes(tmp_path, provider):
+    from google.adk.workflow import START, Workflow
+
+    ext = extension(tmp_path, selected_agent_names=("selected",))
+    agents = [
+        LlmAgent(
+            name=name,
+            model=LocalProvider(
+                model="controlled-provider", endpoint=provider["endpoint"]
+            ),
+            generate_content_config=types.GenerateContentConfig(
+                max_output_tokens=512, http_options=types.HttpOptions(timeout=3000)
+            ),
+        )
+        for name in ("selected", "ordinary")
+    ]
+    for agent in agents:
+        ext.bind_agent(agent)
+    sessions = InMemorySessionService()
+    await sessions.create_session(
+        app_name="test_app", user_id="user", session_id="session"
+    )
+    workflow = Workflow(
+        name="workflow", edges=[(START, agents[0]), (agents[0], agents[1])]
+    )
+    runner = Runner(
+        app=App(name="test_app", root_agent=workflow, plugins=ext.plugins()),
+        session_service=sessions,
+    )
+    provider["responses"] = [(200, [text_response()]), (200, [text_response()])]
+    try:
+        events = await run(runner)
+        assert len(provider["requests"]) == 2
+        attempts = receipts(ext)
+        assert len(attempts) == 1
+        assert attempts[0].operation.max_output_tokens == 512
+        for name, count in (("selected", 1), ("ordinary", 0)):
+            status = ext.long_task_plugin.receipt_status(
+                user_id="user",
+                app_name="test_app",
+                session_id="session",
+                invocation_id=events[-1].invocation_id,
+                agent_name=name,
+            )
+            assert status["physical_model_calls"] == count
+    finally:
+        ext.close()

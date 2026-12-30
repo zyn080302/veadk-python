@@ -1,3 +1,17 @@
+# Copyright (c) 2025 Beijing Volcano Engine Technology Co., Ltd. and/or its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Bounded public BaseLlm adapter with one retry owner."""
 
 from __future__ import annotations
@@ -9,6 +23,30 @@ from typing import Any
 
 from google.adk.models.base_llm import BaseLlm
 from google.genai import types
+
+
+async def _bounded(awaitable, timeout, plugin):
+    """Bound waiting without claiming a cancelled sender has stopped."""
+    future = asyncio.ensure_future(awaitable)
+    plugin._pending_io.add(future)
+
+    def finished(task):
+        plugin._pending_io.discard(task)
+        if not task.cancelled():
+            task.exception()  # Retrieve late errors without logging payloads.
+        if plugin._close_requested:
+            plugin.close_store()
+
+    future.add_done_callback(finished)
+    try:
+        done, _ = await asyncio.wait({future}, timeout=max(0, timeout))
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
+    if not done:
+        future.cancel()
+        raise TimeoutError("Sender wait expired; underlying completion is unconfirmed")
+    return future.result()
 
 
 def _copy_request(request):
@@ -111,6 +149,7 @@ class LongTaskModel(BaseLlm):
             )
             if remaining <= 0:
                 raise c.ContractError(c.ErrorCode.DEADLINE)
+            end = time.monotonic() + remaining
             attempt_request = _copy_request(request)
             # ADK LiteLLM consumes these public HTTP options at its actual
             # completion boundary. Native GenAI counts the initial attempt.
@@ -125,7 +164,28 @@ class LongTaskModel(BaseLlm):
                 name=self.delegate.model,
                 payload=attempt_request.model_dump(mode="json", exclude={"tools_dict"}),
                 reserve=reserve,
+                max_output_tokens=cap,
             )
+            # Durable permission I/O consumes the same original deadline.
+            # Recheck after consumption, before creating the physical sender.
+            remaining = min(
+                end - time.monotonic(),
+                task.spec.deadline_at - time.time(),
+                permit.expires_at - time.time(),
+            )
+            if remaining <= 0:
+                plugin.report(
+                    binding,
+                    operation,
+                    permit,
+                    outcome=c.Outcome.FAILURE,
+                    effect=c.Effect.NONE,
+                    usage=reserve,
+                    result_ref="not-dispatched:" + permit.attempt_id,
+                )
+                raise c.ContractError(c.ErrorCode.DEADLINE)
+            options.timeout = max(1, int(remaining * 1000))
+            end = min(end, time.monotonic() + remaining)
             if (type(self.delegate).__module__, type(self.delegate).__name__) == (
                 "veadk.models.retrying_lite_llm",
                 "RetryingLiteLlm",
@@ -144,14 +204,13 @@ class LongTaskModel(BaseLlm):
             emitted = False
             final = None
             settled = False
-            end = time.monotonic() + remaining
             try:
                 while True:
                     timeout = min(config.idle_timeout_seconds, end - time.monotonic())
                     if timeout <= 0:
                         raise TimeoutError("Model request total deadline exceeded")
                     try:
-                        response = await asyncio.wait_for(anext(iterator), timeout)
+                        response = await _bounded(anext(iterator), timeout, plugin)
                     except StopAsyncIteration:
                         break
                     emitted = True
@@ -168,7 +227,7 @@ class LongTaskModel(BaseLlm):
                             )
                         # Close the actual sender before settlement or exposing
                         # function calls. Unconfirmed cleanup cannot be success.
-                        await asyncio.wait_for(iterator.aclose(), timeout=1)
+                        await _bounded(iterator.aclose(), 1, plugin)
                         usage = getattr(
                             response.usage_metadata, "total_token_count", None
                         )
@@ -197,7 +256,7 @@ class LongTaskModel(BaseLlm):
                 if settled:
                     raise
                 try:
-                    await asyncio.wait_for(iterator.aclose(), timeout=1)
+                    await _bounded(iterator.aclose(), 1, plugin)
                 except (asyncio.TimeoutError, RuntimeError):
                     plugin.report(
                         binding,
@@ -206,6 +265,9 @@ class LongTaskModel(BaseLlm):
                         outcome=c.Outcome.UNKNOWN,
                         effect=c.Effect.UNKNOWN,
                     )
+                    if isinstance(error, asyncio.CancelledError):
+                        plugin.cancel(binding)
+                        raise error
                     raise RuntimeError(
                         "Model sender cleanup is unconfirmed; retry is blocked"
                     ) from None

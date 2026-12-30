@@ -2,7 +2,7 @@
 
 [中文](README.zh.md)
 
-`veadk.extensions.harness` exposes two mutually exclusive integration modes.
+`veadk.extensions.harness` exposes two mutually exclusive legacy integration modes.
 The legacy in-process mode adds three reusable capabilities:
 
 - context preparation for each agent turn
@@ -15,8 +15,15 @@ VeADK Runner. It does not require a separate runtime service.
 Managed Sidecar mode is different: all Harness behavior runs in the private
 Sidecar Runtime. `HarnessExtension.from_env()` only starts that Runtime, applies
 its model/MCP bindings, and owns its lifecycle. In this mode `plugins()` always
-returns an empty list and no `veadk.extensions.harness.plugins` implementation is
-loaded or attached to the application process. Do not combine the two modes.
+returns an empty list for legacy capabilities and no `veadk.extensions.harness.plugins`
+implementation is loaded or attached to the application process. Do not combine
+the two legacy modes.
+
+The optional independent long-task extension can coexist with either mode. It
+uses a separately installed core package and native ADK App plugins. See
+[long-task installation, recovery and verification](../../../docs/harness-long-task-extension.md)
+for its explicit configuration, SQLite/PostgreSQL storage, restart recovery and
+artifact-bound test gate.
 
 ## Install
 
