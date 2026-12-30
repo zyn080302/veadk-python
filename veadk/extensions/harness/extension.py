@@ -186,10 +186,14 @@ class HarnessExtension:
             return [self.long_task_plugin, *plugins]
         return plugins
 
-    def bind_agent(self, agent):
+    def bind_agent(self, agent, *, model_candidates=None):
         """Bind selected native LlmAgents before constructing a Workflow."""
         if self.long_task_plugin is not None:
-            return self.long_task_plugin.bind_agent(agent)
+            return self.long_task_plugin.bind_agent(
+                agent, model_candidates=model_candidates
+            )
+        if model_candidates is not None:
+            raise ValueError("Explicit model_candidates require enabled long-task mode")
         return agent
 
     async def restore_session(self, session_service, *, app_name, user_id, session_id):

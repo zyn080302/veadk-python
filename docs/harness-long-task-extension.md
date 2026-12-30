@@ -75,6 +75,48 @@ independent model-recovery plugin around the same sender. HTTP 429 retries wait
 60 seconds and only proceed when the original deadline can admit the wait plus
 the request. Tools are never automatically retried.
 
+Configure fallback as explicit trusted model instances, including the primary:
+
+```python
+from google.adk.models.lite_llm import LiteLlm
+from veadk.extensions.harness.long_task import LongTaskLiteLLMClient
+
+candidates = tuple(
+    LiteLlm(
+        model=endpoint.model,
+        api_base=endpoint.api_base,
+        api_key=endpoint.api_key,
+        max_tokens=endpoint.output_cap,
+        llm_client=LongTaskLiteLLMClient(),
+    )
+    for endpoint in trusted_endpoints
+)
+extension.bind_agent(agent, model_candidates=candidates)
+```
+
+This applies to the selected LlmAgent, before constructing App/Workflow. Rebinding
+without candidates preserves the existing chain. Each attempt uses one candidate
+in order; after the last candidate it may retry that candidate, subject to the
+single `max_model_attempts` total and original root budget/deadline. This limit is
+not multiplied by candidate count. Authentication/permission failure, cancellation,
+or any already-emitted output prevents switching. Existing configured fallbacks
+must be converted explicitly; nested LiteLLM fallbacks are rejected, never silently
+dropped. Unselected agents retain their existing behavior.
+
+`LongTaskLiteLLMClient` is also exported from `veadk.extensions.harness`. It keeps
+VeADK timing/response telemetry and consumes a single active attempt at the final
+`acompletion` boundary. Cap values, including `extra_body` overrides, are bounded
+by the smallest of the candidate, request and root caps; a candidate's smaller
+cap is never raised. A candidate's smaller positive timeout is also preserved.
+Final timeout is finite and bounded by the attempt's remaining
+time, and SDK retries are zero. A client used without its bound active attempt or
+for a second physical send is rejected. A supplied `AsyncOpenAI` client is copied
+through public `with_options` with bounded timeout and zero retries; unsupported
+custom clients are rejected. Host HTTP hooks must not clear these timeout values.
+This compatibility seam is tested against the locked ADK/LiteLLM versions, not
+arbitrary custom senders; custom BaseLlm implementations still own their actual
+I/O behavior and must honor the same one-send contract.
+
 Permission storage I/O consumes the original request/task deadline; the sender
 rechecks the remaining time immediately before dispatch. If a consumed permit
 expires before dispatch, its quota remains conservatively charged, but the
@@ -147,7 +189,12 @@ the host remains responsible for authorizing persisted material. Previously
 confirmed public text remains available after later model/tool failures, but
 failed drafts and physical receipts do not mark the task successfully completed.
 A final-event material storage failure preserves the confirmed answer for native
-delivery and reports `material_storage_unavailable`; permission/identity/cancel
+delivery and reports `material_storage_unavailable`. If model receipt settlement
+fails with a storage error after a confirmed final response and sender closure,
+only pure text is delivered; the unresolved attempt remains `DISPATCHING`, status
+is `degraded` / `needs_reconciliation`, and later sends are blocked until trusted
+reconciliation. Tool calls and other executable parts are never exposed without
+settlement. Permission/identity/cancel
 failures still propagate. Before-send store failures never authorize dispatch.
 If a sender ignores cancellation, bounded waiting returns with UNKNOWN, retains
 the pending sender, and defers store close until actual exit. This does not prove

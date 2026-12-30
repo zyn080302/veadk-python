@@ -101,6 +101,10 @@ _LEGACY_PLUGIN_EXPORTS = {"HarnessLongRunControlPlugin"}
 
 
 def __getattr__(name: str) -> Any:
+    if name == "LongTaskLiteLLMClient":
+        from veadk.extensions.harness.long_task.litellm import LongTaskLiteLLMClient
+
+        return LongTaskLiteLLMClient
     if name == "LongTaskPlugin":
         from veadk.extensions.harness.long_task.plugin import LongTaskPlugin
 
@@ -138,6 +142,7 @@ __all__ = [
     "HarnessExtension",
     "LongTaskConfig",
     "LongTaskPlugin",
+    "LongTaskLiteLLMClient",
     "HarnessExtensionConfig",
     "HarnessIntervention",
     "HarnessInvocationContextBuilder",

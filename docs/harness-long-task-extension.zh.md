@@ -53,6 +53,40 @@ SQLite 使用独立持久文件。PostgreSQL 配置 `postgres_dsn_env` 环境变
 重试/fallback。不要再叠加独立 ModelRecovery 插件。429 至少等 60 秒，原任务
 剩余时间不足则不重试；工具从不自动重放。
 
+备用模型通过显式可信模型列表配置，列表包含主模型：
+
+```python
+from google.adk.models.lite_llm import LiteLlm
+from veadk.extensions.harness.long_task import LongTaskLiteLLMClient
+
+candidates = tuple(
+    LiteLlm(
+        model=endpoint.model,
+        api_base=endpoint.api_base,
+        api_key=endpoint.api_key,
+        max_tokens=endpoint.output_cap,
+        llm_client=LongTaskLiteLLMClient(),
+    )
+    for endpoint in trusted_endpoints
+)
+extension.bind_agent(agent, model_candidates=candidates)
+```
+
+在构建 App/Workflow 前对选中 LlmAgent 调用；后续不传 candidates 的重复绑定保留
+原候选链。每次尝试按顺序使用一个候选，最后候选可在剩余尝试内再次尝试；整个
+候选链共用一个 `max_model_attempts` 总上限及原根任务预算/截止，次数不按候选
+相乘。鉴权/权限失败、取消或已经输出任何内容后都不切换。已有 fallback 配置
+须显式转换；嵌套 LiteLLM fallback 会明确拒绝，不静默丢弃。未选节点保持原行为。
+
+`LongTaskLiteLLMClient` 也可从 `veadk.extensions.harness` 导入。它保留 VeADK
+耗时/响应观测，在最终 `acompletion` 边界只消费一次有效尝试。包括 `extra_body`
+覆盖在内的 cap 取候选、请求、根限制的最小值，不提高候选自身较小的上限；最终
+候选较小的正数 timeout 也会保留，最终 timeout 有限且不超过本次尝试剩余时间，SDK 重试为零。脱离绑定的有效尝试或
+同一许可再次发送会被拒绝。传入的 `AsyncOpenAI` 客户端通过公开 `with_options`
+复制有限 timeout/零重试选项，其他不支持的自定义客户端会明确拒绝；宿主的 HTTP
+hook 不得再清空这些 timeout。适配已在锁定 ADK/LiteLLM 版本验证，不代表任意
+自定义发送器均受控制；自定义 BaseLlm 仍须在实际 I/O 边界遵守一次发送契约。
+
 许可存储耗时计入原请求和任务截止，实际发送前再次核对剩余时间。许可消费后若
 在发送前过期，仍保守占用任务额度，但确认未发送的回执不计入物理调用指标。
 
@@ -108,7 +142,10 @@ task_key；更换该可信值表示独立新任务，不能作为客户端绕过
 `material_filter(text, role)` 返回 None 可拒绝保存，或返回脱敏文字。插件不保存
 thought 和工具正文；默认还保守拒绝常见凭据赋值和私钥标记。这不是通用密钥清洗
 保证，材料授权仍由宿主负责。最终正文已经确认后，辅助材料落盘遇 STORAGE
-错误不会阻断原生正文交付，但状态变为 `material_storage_unavailable`；身份、
+错误不会阻断原生正文交付，但状态变为 `material_storage_unavailable`。模型已确认
+final 且 sender 已关闭后，若回执结算发生存储错误，只允许纯文本正文继续交付；
+未结算尝试保留 `DISPATCHING`，状态为 `degraded` / `needs_reconciliation`，
+可信对账完成前禁止后续发送。工具调用及其他可执行内容不能在未结算时放行。身份、
 权限和取消错误不被吞掉，发送前的存储失败依然禁止发送。
 
 不合作的工具/模型取消后，插件有限停止等待并保留 UNKNOWN；仍活跃的发送器

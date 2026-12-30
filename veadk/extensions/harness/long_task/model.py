@@ -24,6 +24,8 @@ from typing import Any
 from google.adk.models.base_llm import BaseLlm
 from google.genai import types
 
+from .litellm import LongTaskLiteLLMClient, SendAttempt, advance, candidate_limits
+
 
 async def _bounded(awaitable, timeout, plugin):
     """Bound waiting without claiming a cancelled sender has stopped."""
@@ -121,6 +123,7 @@ def _bound_context(plugin, request):
 
 class LongTaskModel(BaseLlm):
     delegate: BaseLlm
+    candidates: tuple[BaseLlm, ...] = ()
     plugin: Any
 
     @property
@@ -134,26 +137,34 @@ class LongTaskModel(BaseLlm):
         request = _copy_request(llm_request)
         request.config = request.config or types.GenerateContentConfig()
         requested_cap = request.config.max_output_tokens
-        cap = min(requested_cap or config.max_output_tokens, config.max_output_tokens)
-        if cap <= 0:
+        maximum = min(
+            requested_cap or config.max_output_tokens, config.max_output_tokens
+        )
+        if maximum <= 0:
             raise ValueError("Model output cap must be positive")
-        request.config.max_output_tokens = cap
-        _bound_context(plugin, request)
-        input_bytes = len(request.model_dump_json(exclude={"tools_dict"}).encode())
-        reserve = c.Budget(model_calls=1, tokens=input_bytes + cap)
+        candidates = self.candidates or (self.delegate,)
         retry = c.RetryPolicy(max_attempts=config.max_model_attempts)
         for number in range(1, config.max_model_attempts + 1):
-            task = plugin.refresh(binding)
-            remaining = min(
-                config.request_timeout_seconds, task.spec.deadline_at - time.time()
+            delegate = candidates[min(number - 1, len(candidates) - 1)]
+            cap, request_seconds = candidate_limits(
+                delegate, maximum, config.request_timeout_seconds
             )
+            task = plugin.refresh(binding)
+            remaining = min(request_seconds, task.spec.deadline_at - time.time())
             if remaining <= 0:
                 raise c.ContractError(c.ErrorCode.DEADLINE)
             end = time.monotonic() + remaining
             attempt_request = _copy_request(request)
+            attempt_request.model = delegate.model
+            attempt_request.config.max_output_tokens = cap
+            _bound_context(plugin, attempt_request)
+            input_bytes = len(
+                attempt_request.model_dump_json(exclude={"tools_dict"}).encode()
+            )
+            reserve = c.Budget(model_calls=1, tokens=input_bytes + cap)
             # ADK LiteLLM consumes these public HTTP options at its actual
             # completion boundary. Native GenAI counts the initial attempt.
-            is_lite = any(t.__name__ == "LiteLlm" for t in type(self.delegate).__mro__)
+            is_lite = any(t.__name__ == "LiteLlm" for t in type(delegate).__mro__)
             options = attempt_request.config.http_options or types.HttpOptions()
             options.timeout = max(1, int(remaining * 1000))
             options.retry_options = types.HttpRetryOptions(attempts=0 if is_lite else 1)
@@ -161,7 +172,7 @@ class LongTaskModel(BaseLlm):
             operation, permit = plugin.prepare(
                 binding,
                 kind="model",
-                name=self.delegate.model,
+                name=delegate.model,
                 payload=attempt_request.model_dump(mode="json", exclude={"tools_dict"}),
                 reserve=reserve,
                 max_output_tokens=cap,
@@ -186,7 +197,13 @@ class LongTaskModel(BaseLlm):
                 raise c.ContractError(c.ErrorCode.DEADLINE)
             options.timeout = max(1, int(remaining * 1000))
             end = min(end, time.monotonic() + remaining)
-            if (type(self.delegate).__module__, type(self.delegate).__name__) == (
+            client = getattr(delegate, "llm_client", None)
+            send_attempt = (
+                SendAttempt(client, cap, end)
+                if isinstance(client, LongTaskLiteLLMClient)
+                else None
+            )
+            if (type(delegate).__module__, type(delegate).__name__) == (
                 "veadk.models.retrying_lite_llm",
                 "RetryingLiteLlm",
             ):
@@ -195,10 +212,10 @@ class LongTaskModel(BaseLlm):
                 # Explicit compatibility for VeADK's own extra 429 loop only.
                 # Custom BaseLlm/LiteLlm overrides retain their public behavior.
                 iterator = LiteLlm.generate_content_async(
-                    self.delegate, attempt_request, stream=stream
+                    delegate, attempt_request, stream=stream
                 )
             else:
-                iterator = self.delegate.generate_content_async(
+                iterator = delegate.generate_content_async(
                     attempt_request, stream=stream
                 )
             emitted = False
@@ -210,7 +227,9 @@ class LongTaskModel(BaseLlm):
                     if timeout <= 0:
                         raise TimeoutError("Model request total deadline exceeded")
                     try:
-                        response = await _bounded(anext(iterator), timeout, plugin)
+                        response = await _bounded(
+                            advance(iterator, send_attempt), timeout, plugin
+                        )
                     except StopAsyncIteration:
                         break
                     emitted = True
@@ -236,15 +255,32 @@ class LongTaskModel(BaseLlm):
                             if type(usage) is int and usage > 0
                             else reserve.tokens
                         )
-                        plugin.report(
-                            binding,
-                            operation,
-                            permit,
-                            outcome=c.Outcome.SUCCESS,
-                            effect=c.Effect.NONE,
-                            usage=c.Budget(model_calls=1, tokens=tokens),
-                            result_ref="model-response:" + permit.attempt_id,
-                        )
+                        try:
+                            plugin.report(
+                                binding,
+                                operation,
+                                permit,
+                                outcome=c.Outcome.SUCCESS,
+                                effect=c.Effect.NONE,
+                                usage=c.Budget(model_calls=1, tokens=tokens),
+                                result_ref="model-response:" + permit.attempt_id,
+                            )
+                        except c.ContractError as error:
+                            if error.code != c.ErrorCode.STORAGE:
+                                raise
+                            # Do not try to overwrite an uncertain settlement.
+                            # The durable DISPATCHING attempt blocks later sends.
+                            settled = True
+                            if not all(
+                                part.text
+                                and not part.thought
+                                and set(part.model_dump(exclude_none=True))
+                                <= {"text", "thought", "thought_signature"}
+                                for part in response.content.parts
+                            ):
+                                raise  # Never expose unaccounted executable parts.
+                            yield response
+                            return
                         settled = True
                     yield response
                     if settled:
@@ -289,6 +325,9 @@ class LongTaskModel(BaseLlm):
                     outcome=c.Outcome.FAILURE,
                     effect=c.Effect.NONE,
                     usage=reserve,
+                    result_ref="not-dispatched:" + permit.attempt_id
+                    if send_attempt is not None and not send_attempt.consumed
+                    else "",
                 )
                 status = getattr(error, "status_code", None)
                 category = (
@@ -325,3 +364,6 @@ class LongTaskModel(BaseLlm):
                 except asyncio.CancelledError:
                     plugin.cancel(binding)
                     raise
+            finally:
+                if send_attempt is not None:
+                    send_attempt.active = False

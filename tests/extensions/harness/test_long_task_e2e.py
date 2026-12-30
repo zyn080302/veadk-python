@@ -64,7 +64,7 @@ class LocalProvider(BaseLlm):
 
 @pytest.fixture
 def provider():
-    state = {"requests": [], "responses": []}
+    state = {"requests": [], "responses": [], "paths": [], "delays": []}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -74,11 +74,26 @@ def provider():
             state["requests"].append(
                 json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             )
+            state["paths"].append(self.path)
             status, body = state["responses"].pop(0)
+            if state["delays"]:
+                import time
+
+                time.sleep(state["delays"].pop(0))
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            stream = isinstance(body, str)
+            self.send_header(
+                "Content-Type", "text/event-stream" if stream else "application/json"
+            )
+            if stream:
+                # Force a real transport error after delivering one SSE chunk.
+                self.send_header("Content-Length", str(len(body.encode()) + 100))
             self.end_headers()
-            self.wfile.write(json.dumps(body).encode())
+            try:
+                self.wfile.write(body.encode() if stream else json.dumps(body).encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1123,4 +1138,355 @@ async def test_native_workflow_protects_only_selected_nodes(tmp_path, provider):
             )
             assert status["physical_model_calls"] == count
     finally:
+        ext.close()
+
+
+def completion_response(text="Fallback artifact completed."):
+    return {
+        "id": "local-completion",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "fallback",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+    }
+
+
+async def candidate_runner(
+    ext, provider, caps=(4096, 20000), clients=(), model_type=None, timeouts=()
+):
+    from google.adk.models.lite_llm import LiteLlm
+    from veadk.extensions.harness.long_task import LongTaskLiteLLMClient
+
+    candidates = tuple(
+        (model_type or LiteLlm)(
+            model="openai/candidate" + str(index),
+            api_base=provider["endpoint"] + "/candidate" + str(index) + "/v1",
+            api_key="local-fixture-only",
+            max_tokens=cap,
+            extra_body={"max_tokens": cap},
+            num_retries=5,
+            max_retries=5,
+            timeout=timeouts[index] if timeouts else 9999,
+            llm_client=LongTaskLiteLLMClient(),
+            **({"client": clients[index]} if clients else {}),
+        )
+        for index, cap in enumerate(caps)
+    )
+    agent = LlmAgent(name="worker", model=candidates[0])
+    ext.bind_agent(agent, model_candidates=candidates)
+    # Native startup/Workflow final binding must retain the explicit candidates.
+    ext.bind_agent(agent)
+    sessions = InMemorySessionService()
+    await sessions.create_session(
+        app_name="test_app", user_id="user", session_id="session"
+    )
+    return Runner(
+        app=App(name="test_app", root_agent=agent, plugins=ext.plugins()),
+        session_service=sessions,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_cap,expected", [(20000, 4096), (512, 512)])
+async def test_fallback_physical_permits_and_final_send_caps(
+    tmp_path, provider, fallback_cap, expected
+):
+    from openai import AsyncOpenAI
+
+    sent_timeouts = []
+
+    async def observe(request):
+        sent_timeouts.append(request.extensions["timeout"])
+
+    clients = [
+        AsyncOpenAI(
+            api_key="local-fixture-only",
+            base_url=provider["endpoint"] + "/candidate" + str(i) + "/v1",
+            max_retries=5,
+            timeout=9999,
+            http_client=httpx.AsyncClient(
+                event_hooks={"request": [observe]}, trust_env=False
+            ),
+        )
+        for i in range(2)
+    ]
+    provider["responses"] = [
+        (503, {"error": {"message": "temporary"}}),
+        (200, completion_response()),
+    ]
+    ext = extension(tmp_path, max_model_calls=2)
+    try:
+        events = await run(
+            await candidate_runner(
+                ext, provider, (4096, fallback_cap), clients, timeouts=(9999, 2)
+            )
+        )
+        assert events[-1].content.parts[0].text == "Fallback artifact completed."
+        assert provider["paths"] == [
+            "/candidate0/v1/chat/completions",
+            "/candidate1/v1/chat/completions",
+        ]
+        assert [
+            r.get("max_tokens", r.get("max_completion_tokens"))
+            for r in provider["requests"]
+        ] == [4096, expected]
+        attempts = receipts(ext)
+        assert len(attempts) == 2
+        assert sorted(a.operation.max_output_tokens for a in attempts) == sorted(
+            [4096, expected]
+        )
+        assert sorted(a.receipt.outcome.value for a in attempts) == [
+            "failure",
+            "success",
+        ]
+        assert len(sent_timeouts) == 2
+        assert all(0 < value <= 60 for item in sent_timeouts for value in item.values())
+        assert all(0 < value <= 2 for value in sent_timeouts[1].values())
+    finally:
+        for client in clients:
+            await client.close()
+        ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_fallback_auth_failure_does_not_switch(tmp_path, provider, status):
+    provider["responses"] = [(status, {"error": {"message": "denied"}})]
+    ext = extension(tmp_path)
+    try:
+        with pytest.raises(Exception):
+            await run(await candidate_runner(ext, provider))
+        assert len(provider["requests"]) == len(receipts(ext)) == 1
+        assert receipts(ext)[0].receipt.outcome.value == "failure"
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_total_attempt_budget(tmp_path, provider):
+    provider["responses"] = [(503, {"error": {"message": "temporary"}})] * 3
+    ext = extension(tmp_path, max_model_attempts=3)
+    try:
+        with pytest.raises(Exception):
+            await run(await candidate_runner(ext, provider, (4096, 2048, 1024)))
+        assert len(provider["requests"]) == len(receipts(ext)) == 3
+        assert provider["paths"] == [
+            "/candidate" + str(i) + "/v1/chat/completions" for i in range(3)
+        ]
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_root_budget_does_not_reset(tmp_path, provider):
+    provider["responses"] = [(503, {"error": {"message": "temporary"}})]
+    ext = extension(tmp_path, max_model_calls=1)
+    try:
+        with pytest.raises(Exception, match="budget_exhausted"):
+            await run(await candidate_runner(ext, provider))
+        assert len(provider["requests"]) == len(receipts(ext)) == 1
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_root_deadline_does_not_reset(tmp_path, provider):
+    provider["responses"] = [(503, {"error": {"message": "temporary"}})]
+    provider["delays"] = [1.2]
+    ext = extension(
+        tmp_path,
+        task_timeout_seconds=1,
+        request_timeout_seconds=1,
+        idle_timeout_seconds=1,
+    )
+    try:
+        with pytest.raises(Exception):
+            await run(await candidate_runner(ext, provider))
+        assert len(provider["requests"]) == len(receipts(ext)) == 1
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_cancel_does_not_switch(tmp_path, provider):
+    provider["responses"] = [(200, completion_response())]
+    provider["delays"] = [1]
+    ext = extension(tmp_path)
+    try:
+        runner = await candidate_runner(ext, provider)
+        running = asyncio.create_task(run(runner))
+        for _ in range(100):
+            if provider["requests"]:
+                break
+            await asyncio.sleep(0.01)
+        assert len(provider["requests"]) == 1
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert len(provider["requests"]) == len(receipts(ext)) == 1
+        assert receipts(ext)[0].receipt.outcome.value == "unknown"
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_after_stream_output_is_forbidden(tmp_path, provider):
+    from google.adk.agents.run_config import RunConfig
+    from google.adk.agents._streaming_mode import StreamingMode
+    from google.adk.models.lite_llm import LiteLlm
+
+    class FailAfterPartial(LiteLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            # Inject a decoder failure only after actual HTTP stream output.
+            async for response in super().generate_content_async(llm_request, stream):
+                yield response
+                if response.partial:
+                    error = RuntimeError("Controlled failure after a decoded chunk")
+                    error.status_code = 503
+                    raise error
+
+    chunk = {
+        "id": "local-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "candidate0",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": "Partial artifact"},
+                "finish_reason": None,
+            }
+        ],
+    }
+    provider["responses"] = [(200, "data: " + json.dumps(chunk) + "\n\n")]
+    ext = extension(tmp_path)
+    seen = []
+    try:
+        runner = await candidate_runner(ext, provider, model_type=FailAfterPartial)
+        with pytest.raises(Exception):
+            async for event in runner.run_async(
+                user_id="user",
+                session_id="session",
+                new_message=types.Content(
+                    role="user", parts=[types.Part(text="Finish the artifact")]
+                ),
+                run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+            ):
+                seen.append(event)
+        assert any(e.partial and "Partial artifact" in str(e.content) for e in seen)
+        assert len(provider["requests"]) == len(receipts(ext)) == 1
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_long_task_litellm_client_rejects_unbound_send(provider):
+    from veadk.extensions.harness.long_task import LongTaskLiteLLMClient
+
+    with pytest.raises(RuntimeError, match="attempt"):
+        await LongTaskLiteLLMClient().acompletion(
+            model="openai/standalone",
+            messages=[{"role": "user", "content": "No permit"}],
+            tools=None,
+            api_base=provider["endpoint"] + "/v1",
+            api_key="local-fixture-only",
+        )
+    assert provider["requests"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_tool_call", [False, True])
+async def test_receipt_storage_failure_preserves_only_confirmed_text(
+    tmp_path, provider, has_tool_call
+):
+    import sqlite3
+
+    ext = extension(tmp_path)
+    denied, writes, invocation_ids = [], [], []
+
+    def authorize(action, table, *_args):
+        if action == sqlite3.SQLITE_UPDATE and table == "attempts":
+            denied.append(table)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    class FailReceiptAfterHTTP(LocalProvider):
+        async def generate_content_async(self, llm_request, stream=False):
+            async for response in super().generate_content_async(llm_request, stream):
+                invocation_ids.append(ext.long_task_plugin.current().invocation_id)
+                # Inject an actual durable receipt write failure after the
+                # provider has confirmed completion over loopback HTTP.
+                ext.long_task_plugin.store._db.set_authorizer(authorize)
+                yield response
+
+    def write_artifact(value: str) -> dict:
+        """Record an observable side effect."""
+        writes.append(value)
+        return {"written": value}
+
+    answer = "Confirmed final remains available when the receipt store fails."
+    provider["responses"] = [
+        (200, [tool_response() if has_tool_call else text_response(answer)])
+    ]
+    sessions = InMemorySessionService()
+    await sessions.create_session(
+        app_name="test_app", user_id="user", session_id="session"
+    )
+    runner = Runner(
+        app=App(
+            name="test_app",
+            root_agent=LlmAgent(
+                name="worker",
+                model=FailReceiptAfterHTTP(
+                    model="controlled-provider", endpoint=provider["endpoint"]
+                ),
+                tools=[write_artifact],
+            ),
+            plugins=ext.plugins(),
+        ),
+        session_service=sessions,
+    )
+    try:
+        if has_tool_call:
+            with pytest.raises(ext.long_task_plugin.core.ContractError) as error:
+                await run(runner)
+            assert error.value.code == ext.long_task_plugin.core.ErrorCode.STORAGE
+        else:
+            events = await run(runner)
+            assert events[-1].content.parts[0].text == answer
+            history = await sessions.get_session(
+                app_name="test_app", user_id="user", session_id="session"
+            )
+            assert history.events[-1].content.parts[0].text == answer
+        assert denied
+        assert writes == []
+        assert len(provider["requests"]) == 1
+        ext.long_task_plugin.store._db.set_authorizer(None)
+        attempts = receipts(ext)
+        assert len(attempts) == 1
+        assert attempts[0].state.value in ("dispatching", "unknown")
+        status = ext.long_task_plugin.receipt_status(
+            user_id="user",
+            app_name="test_app",
+            session_id="session",
+            invocation_id=invocation_ids[0],
+            agent_name="worker",
+        )
+        assert status["status"] == "degraded"
+        assert status["reason"] == "needs_reconciliation"
+        assert status["physical_model_calls"] == 1
+        with pytest.raises(ext.long_task_plugin.core.ContractError) as error:
+            await run(runner, "Continue the same task.")
+        assert error.value.code == ext.long_task_plugin.core.ErrorCode.UNKNOWN
+        assert len(provider["requests"]) == 1
+        assert writes == []
+    finally:
+        ext.long_task_plugin.store._db.set_authorizer(None)
         ext.close()

@@ -350,11 +350,12 @@ class LongTaskPlugin(BasePlugin):
             control_revision=task.control_revision,
         )
 
-    def bind_agent(self, agent):
+    def bind_agent(self, agent, *, model_candidates=None):
         from google.adk.agents.llm_agent import LlmAgent
         from google.adk.tools.base_tool import BaseTool
         from google.adk.tools.function_tool import FunctionTool
         from .model import LongTaskModel
+        from .litellm import prepare_candidate
         from .tool import LongTaskTool, LongTaskToolset
         from google.adk.tools.base_toolset import BaseToolset
 
@@ -362,16 +363,34 @@ class LongTaskPlugin(BasePlugin):
             not self.config.selected_agent_names
             or agent.name in self.config.selected_agent_names
         )
+        if model_candidates is not None and (
+            not isinstance(agent, LlmAgent)
+            or not selected
+            or type(model_candidates) is not tuple
+            or not model_candidates
+        ):
+            raise ValueError(
+                "model_candidates requires a nonempty tuple for a selected LlmAgent"
+            )
         if isinstance(agent, LlmAgent) and selected:
             if (
-                not isinstance(agent.model, LongTaskModel)
+                model_candidates is not None
+                or not isinstance(agent.model, LongTaskModel)
                 or agent.model.plugin is not self
             ):
                 delegate = agent.canonical_model
                 if isinstance(delegate, LongTaskModel):
-                    delegate = delegate.delegate
+                    candidates = delegate.candidates or (delegate.delegate,)
+                else:
+                    candidates = (delegate,)
+                candidates = tuple(
+                    prepare_candidate(item) for item in (model_candidates or candidates)
+                )
                 agent.model = LongTaskModel(
-                    model=delegate.model, delegate=delegate, plugin=self
+                    model=candidates[0].model,
+                    delegate=candidates[0],
+                    candidates=candidates,
+                    plugin=self,
                 )
             wrapped = []
             for tool in agent.tools:

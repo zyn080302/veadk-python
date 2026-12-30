@@ -16,10 +16,14 @@
 
 from .config import LongTaskConfig
 
-__all__ = ["LongTaskConfig", "LongTaskPlugin"]
+__all__ = ["LongTaskConfig", "LongTaskPlugin", "LongTaskLiteLLMClient"]
 
 
 def __getattr__(name):
+    if name == "LongTaskLiteLLMClient":
+        from .litellm import LongTaskLiteLLMClient
+
+        return LongTaskLiteLLMClient
     if name == "LongTaskPlugin":
         from .plugin import LongTaskPlugin
 
