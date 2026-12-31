@@ -36,6 +36,7 @@ from typing import Any
 
 from .failover_proxy import StableHttpRelay
 from .mcp_loopback_proxy import SidecarMcpHttpRelay
+from .process_supervisor import ProcessSupervisorClient
 from .mcp_upstream_proxy import ManagedMcpUpstreamRelay
 from .runtime_gateway_proxy import RuntimeGatewayHttpRelay
 from .sidecar_config import (
@@ -97,6 +98,11 @@ class SidecarBinding:
     @property
     def env(self) -> dict[str, str]:
         return dict(self.spec.env)
+
+    @property
+    def process_supervisor(self) -> ProcessSupervisorClient:
+        """Control the discovered same-user supervisor without private imports."""
+        return ProcessSupervisorClient.from_env(self.spec.env)
 
     def apply_env(
         self, environ: MutableMapping[str, str] | None = None
@@ -163,7 +169,11 @@ class SidecarBinding:
                 or runtime_env.get(self.config.model_proxy.upstream_base_url_env)
             )
             if self.spec.model_proxy_url and model_upstream:
-                relay = StableHttpRelay(self.spec.model_proxy_url, model_upstream)
+                relay = StableHttpRelay(
+                    self.spec.model_proxy_url,
+                    model_upstream,
+                    allow_fallback=self.config.fail_open,
+                )
                 self._relays.append(relay)
                 self.spec.model_proxy_url = relay.url
                 if "MODEL_AGENT_API_BASE" in self.spec.env:
@@ -180,7 +190,9 @@ class SidecarBinding:
                 for sidecar_url, direct_url in zip(
                     self.spec.mcp_urls, mcp_upstreams, strict=True
                 ):
-                    relay = StableHttpRelay(sidecar_url, direct_url)
+                    relay = StableHttpRelay(
+                        sidecar_url, direct_url, allow_fallback=self.config.fail_open
+                    )
                     self._relays.append(relay)
                     relay_urls.append(relay.url)
                 self.spec.mcp_urls = relay_urls
@@ -263,8 +275,8 @@ class SidecarBinding:
                     relay.activate_fallback()
                 self.spec.status = "degraded"
                 message = (
-                    "Sidecar exited; Runtime Gateway transport remains fail closed"
-                    if self.config.transport == "apig_runtime_port"
+                    "Sidecar exited; transport remains fail closed"
+                    if not self.config.fail_open
                     else "Sidecar exited; direct upstream fallback is active"
                 )
                 self.spec.diagnostics.append(
@@ -274,7 +286,8 @@ class SidecarBinding:
                         "message": message,
                     }
                 )
-                self._restore_nonrelay_env()
+                if self.config.fail_open:
+                    self._restore_nonrelay_env()
                 if self.config_path is not None:
                     self.config_path.unlink(missing_ok=True)
 
@@ -359,6 +372,16 @@ def start_harness_sidecar(
         if not isinstance(discovery, dict):
             raise HarnessSidecarError("runtime discovery must be a JSON object")
         spec = SidecarBindingSpec.from_discovery(discovery)
+        if resolved.process_supervisor.enabled:
+            supervision = discovery.get("process_supervisor", {})
+            if (
+                not isinstance(supervision, dict)
+                or supervision.get("running") is not True
+                or not spec.env.get("HARNESS_PROCESS_SUPERVISOR_SOCKET")
+                or supervision.get("socket_path")
+                != spec.env["HARNESS_PROCESS_SUPERVISOR_SOCKET"]
+            ):
+                raise HarnessSidecarError("Process supervisor discovery is unavailable")
         if spec.status == "error" or (
             spec.status == "degraded" and not resolved.fail_open
         ):

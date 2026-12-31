@@ -25,6 +25,12 @@ from .component_catalog import (
     get_harness_sidecar_catalog,
 )
 from .deploy import build_runtime_network, deploy_harness, to_runtime_env
+from .process_supervisor import (
+    ProcessControlError,
+    ProcessControlUnknown,
+    ProcessSupervisorClient,
+    ProcessSupervisorConfig,
+)
 from .runtime_components import (
     RUNTIME_COMPONENT_ORDER,
     resolve_runtime_components,
@@ -72,6 +78,10 @@ __all__ = [
     "MCPGatewayConfig",
     "ModelProxyConfig",
     "PLAN_SCHEMA_VERSION",
+    "ProcessControlError",
+    "ProcessControlUnknown",
+    "ProcessSupervisorClient",
+    "ProcessSupervisorConfig",
     "PRODUCT_COMPONENT_ORDER",
     "RUNTIME_COMPONENT_ORDER",
     "ResolvedHarnessPlan",

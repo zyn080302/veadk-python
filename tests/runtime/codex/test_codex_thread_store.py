@@ -683,7 +683,10 @@ def _tid(i: int) -> str:
 
 
 @pytest.mark.asyncio
-async def test_memory_store_evicts_lru_by_record_count(caplog) -> None:
+async def test_memory_store_evicts_lru_by_record_count(caplog, monkeypatch) -> None:
+    from veadk.runtime.codex import thread_store
+
+    monkeypatch.setattr(thread_store.logger, "handlers", [caplog.handler])
     store = InMemoryThreadStore(max_records=3)
     for i in range(3):
         await store.save(

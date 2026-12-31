@@ -119,6 +119,7 @@ def test_legacy_dirs_without_owner_locks_are_never_removed_automatically(
 def test_failed_root_removal_is_not_counted_as_success(
     temp_dir, monkeypatch, caplog
 ) -> None:
+    monkeypatch.setattr(private_dirs.logger, "handlers", [caplog.handler])
     root = _dead_root(temp_dir, WORKSPACE_ROOT_PREFIX)
 
     def fail_remove(*args, **kwargs):

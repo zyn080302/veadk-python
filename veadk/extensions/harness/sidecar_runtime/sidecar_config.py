@@ -24,8 +24,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .component_catalog import CATALOG_VERSION
+from .component_catalog import CATALOG_VERSION, PRODUCT_COMPONENT_ORDER
 from .profiles import expand_sidecar_profile
+from .process_supervisor import ProcessSupervisorConfig
 from .runtime_components import (
     resolve_runtime_components,
     runtime_flavor_for_components,
@@ -74,6 +75,9 @@ class HarnessSidecarConfig(SidecarConfigModel):
     runtime_version: str | None = None
     component_overrides: dict[str, bool] = Field(default_factory=dict)
     fail_open: bool = True
+    process_supervisor: ProcessSupervisorConfig = Field(
+        default_factory=ProcessSupervisorConfig
+    )
     startup_timeout_seconds: float = 20.0
     runtime_command: list[str] | None = None
     transport: Literal["local", "apig_runtime_port"] = "local"
@@ -91,10 +95,31 @@ class HarnessSidecarConfig(SidecarConfigModel):
             return value
         raw = dict(value or {})
         profile = str(raw.get("profile") or "default")
+        supervisor = raw.get("process_supervisor") or {}
+        supervisor_enabled = (
+            supervisor.enabled
+            if isinstance(supervisor, ProcessSupervisorConfig)
+            else supervisor.get("enabled") is True
+            if isinstance(supervisor, Mapping)
+            else False
+        )
+        overrides = raw.get("component_overrides") or {}
+        if (
+            supervisor_enabled
+            and raw.get("enabled", True) is True
+            and all(overrides.get(name) is False for name in PRODUCT_COMPONENT_ORDER)
+        ):
+            expanded = expand_sidecar_profile(profile, {**raw, "enabled": False})
+            expanded["enabled"] = True
+            return expanded
         return expand_sidecar_profile(profile, raw)
 
     @model_validator(mode="after")
     def _validate_transport(self) -> "HarnessSidecarConfig":
+        if self.process_supervisor.enabled and self.transport != "local":
+            raise ValueError("process supervision requires local transport")
+        if self.process_supervisor.enabled and not self.enabled:
+            raise ValueError("process supervision requires an enabled sidecar")
         if self.transport != "apig_runtime_port":
             return self
         if self.fail_open:
@@ -135,7 +160,7 @@ class HarnessSidecarConfig(SidecarConfigModel):
         plan = self.resolved_plan
         if not plan.valid:
             raise ValueError("; ".join(plan.errors))
-        return {
+        payload = {
             "schema_version": "1",
             "enabled": self.enabled,
             "profile": self.profile,
@@ -145,10 +170,23 @@ class HarnessSidecarConfig(SidecarConfigModel):
             "mcp_gateway": self.mcp_gateway.model_dump(exclude_none=True),
         }
 
+        if self.process_supervisor.enabled:
+            payload["process_supervisor"] = self.process_supervisor.model_dump()
+            if not plan.enabled:
+                payload.pop("resolved_plan")
+        return payload
+
     @property
     def resolved_plan(self) -> ResolvedHarnessPlan:
         return resolve_harness_sidecar_selection(
-            enabled=self.enabled,
+            enabled=self.enabled
+            and not (
+                self.process_supervisor.enabled
+                and all(
+                    self.component_overrides.get(name) is False
+                    for name in PRODUCT_COMPONENT_ORDER
+                )
+            ),
             profile=self.profile,
             component_overrides=self.component_overrides,
             catalog_version=self.catalog_version,
@@ -241,6 +279,9 @@ class HarnessSidecarConfig(SidecarConfigModel):
                 ),
                 "runtime_version": values.get("HARNESS_SIDECAR_RUNTIME_VERSION"),
                 "component_overrides": component_overrides,
+                "process_supervisor": _env_json_object(
+                    values.get("HARNESS_PROCESS_SUPERVISOR_CONFIG")
+                ),
                 "fail_open": _env_bool(values.get("HARNESS_SIDECAR_FAIL_OPEN"), True),
                 "transport": values.get("HARNESS_SIDECAR_TRANSPORT", "local"),
                 "runtime_gateway_endpoint_env": values.get(
@@ -401,6 +442,10 @@ def sidecar_config_to_env(
         "HARNESS_MCP_READONLY_SEGMENTS": ",".join(config.mcp_gateway.readonly_segments),
         "HARNESS_MCP_PRESETS": ",".join(config.mcp_gateway.presets),
     }
+    if config.process_supervisor.enabled:
+        env["HARNESS_PROCESS_SUPERVISOR_CONFIG"] = (
+            config.process_supervisor.model_dump_json()
+        )
     if config.runtime_version is not None:
         env["HARNESS_SIDECAR_RUNTIME_VERSION"] = config.runtime_version
     return env

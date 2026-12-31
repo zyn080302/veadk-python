@@ -190,6 +190,8 @@ jobs:
             python -m pytest -q \
               tests/extensions/harness/sidecar_runtime/test_streaming_relays.py \
               tests/extensions/harness/sidecar_runtime/test_failover_proxy.py \
+              tests/extensions/harness/sidecar_runtime/test_sidecar.py \
+              tests/extensions/harness/sidecar_runtime/test_process_supervisor.py \
               tests/extensions/harness/sidecar_runtime/test_mcp_upstream_proxy.py \
               tests/extensions/harness/sidecar_runtime/test_mcp_loopback_proxy.py
           ) > "$RUNNER_TEMP/sidecar-streaming.log" 2>&1 &

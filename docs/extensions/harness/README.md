@@ -279,3 +279,73 @@ application.
 Usually no. Add `plugins=build_harness_plugins(...)` when constructing the
 `Runner`; your tools, model settings, and agent instructions can keep
 their existing structure.
+
+## Local process supervision with Codex runtime
+
+The `codex` extra pins `openai-codex==0.180.0` and its matching CLI. The optional
+sidecar control client uses a local Unix socket and imports neither the private
+Harness SDK nor the service package. Install the sidecar runtime separately.
+
+```python
+from pathlib import Path
+import sys
+import time
+from veadk.extensions.harness.sidecar_runtime import (
+    HarnessSidecarConfig, start_harness_sidecar,
+)
+from veadk.extensions.harness.sidecar_runtime.component_catalog import PRODUCT_COMPONENT_ORDER
+
+config = HarnessSidecarConfig(
+    fail_open=False,
+    component_overrides={name: False for name in PRODUCT_COMPONENT_ORDER},
+    model_proxy={"enabled": False},
+    mcp_gateway={"enabled": False},
+    process_supervisor={"enabled": True},
+)
+# Keep this lifecycle owner alive independently of the protected worker.
+with start_harness_sidecar(config) as binding:
+    control = binding.process_supervisor
+    status = control.register({
+        "process_id": "agent-worker-1",
+        "argv": [sys.executable, str(Path("agent_worker.py").resolve())],
+        "cwd": str(Path.cwd()),
+        "env_names": ["PATH", "LANG"],
+        "max_restarts": 2,
+        "max_runtime_seconds": 900,
+        "backoff_seconds": 1,
+    })
+    # Serve application requests while this context stays open.
+    # On user cancellation, call control.unregister("agent-worker-1").
+    while status["state"] in {"starting", "running", "backoff"}:
+        time.sleep(0.1)
+        status = control.status("agent-worker-1")
+    print(status["state"])
+```
+
+The worker must already exist and use durable application state. All process
+generations share the original registration deadline and restart limit. Identical
+registration IDs are idempotent; conflicting specs are rejected. Control operations
+have a three-second total timeout by default. A response loss raises
+`ProcessControlUnknown`: query `status()` for the original ID before deciding
+what happened. Do not create a new ID to retry a possibly accepted launch.
+
+This control surface starts an independently supervised **host**, which may use
+`Agent(runtime="codex")`. Its stdout/stdin are not a reconnectable App Server
+transport. Registering `codex app-server` alone cannot reconnect an existing SDK
+stdio pipe. The host must restore its original thread/task identity, cancellation
+and remaining budgets, and reconcile uncertain writes before continuing.
+Registration state is currently in memory; a sidecar crash requires an external
+lifecycle owner. Do not expose process registration to model tools.
+
+`attach_pid` can register an existing same-user process on Linux with pidfd;
+other platforms reject attachment. Missing heartbeat never proves that an attached
+external process is dead. For model/MCP guardrails, `fail_open=False` keeps the
+relay closed if the sidecar exits; it does not silently bypass to the provider.
+Enabling process supervision alone does not install model budgets or business
+reconciliation.
+
+Validation: `tests/extensions/harness/sidecar_runtime/test_process_supervisor.py`
+covers the public protocol. Set `VEADK_TEST_SIDECAR_COMMAND` to an independently
+installed runtime executable and run `test_process_supervisor_integration.py` for
+real IPC, SIGKILL recovery, preserved checkpoints, cancellation and shared deadlines.
+These tests use local workers; they do not establish real-model task success.
