@@ -146,28 +146,37 @@ def test_installed_runtime_restores_real_codex_host_session(binding, tmp_path):
     child = tmp_path / "host.py"
     # This is the registered host's startup policy. The test only kills the
     # first generation; it never starts the successor or sends its next turn.
-    source = fixture._CHILD.replace(
-        "import asyncio, json, sys", "import asyncio, json, os, sys"
-    ).replace(
-        "db, url, session_id, text, bookings = sys.argv[1:6]",
-        "db, url, session_id, text, bookings = sys.argv[1:6]\n"
-        "generation = int(os.environ.get('HARNESS_PROCESS_GENERATION', '0'))\n"
-        "if generation > 1:\n"
-        "    text = 'Continue the interrupted request from its saved results. "
-        "Do not repeat completed effects.'",
-    ).replace(
-        'print(json.dumps({"thread_id": record.thread_id if record else None}))',
-        "from pathlib import Path\n"
-        "    result = {'thread_id': record.thread_id if record else None, "
-        "'generation': generation}\n"
-        f"    Path({str(result_path)!r}).write_text(json.dumps(result))",
+    source = (
+        fixture._CHILD.replace(
+            "import asyncio, json, sys", "import asyncio, json, os, sys"
+        )
+        .replace(
+            "db, url, session_id, text, bookings = sys.argv[1:6]",
+            "db, url, session_id, text, bookings = sys.argv[1:6]\n"
+            "generation = int(os.environ.get('HARNESS_PROCESS_GENERATION', '0'))\n"
+            "if generation > 1:\n"
+            "    text = 'Continue the interrupted request from its saved results. "
+            "Do not repeat completed effects.'",
+        )
+        .replace(
+            'print(json.dumps({"thread_id": record.thread_id if record else None}))',
+            "from pathlib import Path\n"
+            "    result = {'thread_id': record.thread_id if record else None, "
+            "'generation': generation}\n"
+            f"    Path({str(result_path)!r}).write_text(json.dumps(result))",
+        )
     )
     child.write_text(source)
 
     def command(message):
         return [
-            sys.executable, str(child), str(db), backend.url,
-            "supervised-session", message, str(bookings),
+            sys.executable,
+            str(child),
+            str(db),
+            backend.url,
+            "supervised-session",
+            message,
+            str(bookings),
         ]
 
     client = binding.process_supervisor
@@ -176,7 +185,9 @@ def test_installed_runtime_restores_real_codex_host_session(binding, tmp_path):
         # Seed a saved native thread before the interrupted invocation.
         seed = subprocess.run(
             command("remember the word PAPAYA"),
-            env={"PATH": os.defpath}, capture_output=True, timeout=90,
+            env={"PATH": os.defpath},
+            capture_output=True,
+            timeout=90,
         )
         assert seed.returncode == 0, "seed host failed"
         first_thread = json.loads(result_path.read_text())["thread_id"]
@@ -184,9 +195,11 @@ def test_installed_runtime_restores_real_codex_host_session(binding, tmp_path):
         result_path.unlink()
         backend.mode = "book_then_wait"
         launch = spec(
-            tmp_path, process_id=process_id,
+            tmp_path,
+            process_id=process_id,
             argv=command("book a table for two"),
-            max_runtime_seconds=100, backoff_seconds=0.1,
+            max_runtime_seconds=100,
+            backoff_seconds=0.1,
             env_names=["PATH"],
         )
         first = client.register(launch)
