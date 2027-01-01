@@ -49,6 +49,7 @@ class LongTaskConfig(BaseModel):
     request_timeout_seconds: int = Field(default=60, gt=0, le=3600)
     idle_timeout_seconds: int = Field(default=20, gt=0, le=3600)
     max_model_attempts: int = Field(default=2, gt=0, le=20)
+    # Capacity for loading saved recovery material; never trims live history.
     context_window_tokens: int = Field(default=32768, gt=0)
 
     @model_validator(mode="after")
@@ -70,7 +71,7 @@ class LongTaskConfig(BaseModel):
         if self.idle_timeout_seconds > self.request_timeout_seconds:
             raise ValueError("idle timeout cannot exceed request timeout")
         if self.max_output_tokens >= self.context_window_tokens:
-            raise ValueError("context window must reserve room for input")
+            raise ValueError("recovery material window must reserve room for input")
         if (
             not self.postgres_lock_timeout_seconds
             <= self.postgres_io_timeout_seconds

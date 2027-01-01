@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any
 
@@ -59,68 +58,6 @@ def _copy_request(request):
     return copied
 
 
-def _bound_context(plugin, request):
-    """Map native content groups to the core's bounded selection policy."""
-    groups, current, pending = [], [], set()
-    for content in request.contents:
-        current.append(content)
-        for part in content.parts or []:
-            if part.function_call:
-                call = part.function_call
-                pending.add(call.id or call.name)
-            if part.function_response:
-                response = part.function_response
-                pending.discard(response.id or response.name)
-        if not pending:
-            groups.append(current)
-            current = []
-    if current:
-        groups.append(current)
-    if not groups:
-        return
-    # Group trimming is only over whole historical request/response groups.
-    # Keep the root goal and recent material within the public core cap.
-    if len(groups) > 128:
-        groups = groups[:1] + groups[-127:]
-    last_user = max(
-        (
-            i
-            for i, group in enumerate(groups)
-            if any(
-                content.role == "user" and any(p.text for p in content.parts or [])
-                for content in group
-            )
-        ),
-        default=0,
-    )
-    items = tuple(
-        plugin.core.ContextItem(
-            str(i),
-            json.dumps(
-                [
-                    content.model_dump(mode="json", exclude_none=True)
-                    for content in group
-                ]
-            ),
-            str(i),
-            priority=i,
-            required=i in (0, last_user, len(groups) - 1),
-        )
-        for i, group in enumerate(groups)
-    )
-    overhead = len(request.model_dump_json(exclude={"tools_dict", "contents"}).encode())
-    selection = plugin.core.select_context(
-        items,
-        token_counter=lambda text: len(text.encode()),
-        window_tokens=plugin.config.context_window_tokens,
-        output_reserve=request.config.max_output_tokens,
-        instruction_tokens=overhead,
-    )
-    request.contents = [
-        content for item in selection.items for content in groups[int(item.reference)]
-    ]
-
-
 class LongTaskModel(BaseLlm):
     delegate: BaseLlm
     candidates: tuple[BaseLlm, ...] = ()
@@ -157,7 +94,6 @@ class LongTaskModel(BaseLlm):
             attempt_request = _copy_request(request)
             attempt_request.model = delegate.model
             attempt_request.config.max_output_tokens = cap
-            _bound_context(plugin, attempt_request)
             input_bytes = len(
                 attempt_request.model_dump_json(exclude={"tools_dict"}).encode()
             )

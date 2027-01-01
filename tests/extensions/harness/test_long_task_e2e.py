@@ -747,7 +747,9 @@ async def test_real_postgres_restart_and_budget(tmp_path, provider, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_long_multi_turn_task_restart_retry_and_context_bound(tmp_path, provider):
+async def test_long_multi_turn_task_restart_retry_preserves_native_context(
+    tmp_path, provider
+):
     writes = []
 
     async def write_artifact(value: str) -> dict:
@@ -807,10 +809,57 @@ async def test_long_multi_turn_task_restart_retry_and_context_bound(tmp_path, pr
     assert writes == [f"step-{i}" for i in range(20)]
     assert len(provider["requests"]) == 41
     assert len(receipts(ext)) == 61
-    assert len(provider["requests"][-1]["contents"]) < 40
+    # Recovery adds selected durable material. It must not also trim the native
+    # history accumulated since the session was restored at step 10.
+    outgoing = json.dumps(provider["requests"][-1]["contents"])
+    for step in range(10, 19):
+        assert f"Step {step} committed with verified evidence." in outgoing
     with pytest.raises(Exception, match="budget_exhausted"):
         await run(runner, "Must not create a fresh root budget.")
     ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_pairs", [12, 130])
+async def test_stability_model_preserves_all_native_history(
+    tmp_path, provider, history_pairs
+):
+    from google.adk.events import Event
+
+    sessions = InMemorySessionService()
+    session = await sessions.create_session(
+        app_name="test_app", user_id="user", session_id="session"
+    )
+    expected = []
+    for index in range(history_pairs):
+        for role, author in (("user", "user"), ("model", "worker")):
+            text = f"Native {role} history {index}: " + "retained source material " * 5
+            expected.append(text)
+            await sessions.append_event(
+                session=session,
+                event=Event(
+                    invocation_id=f"old-{index}",
+                    author=author,
+                    content=types.Content(role=role, parts=[types.Part(text=text)]),
+                ),
+            )
+    provider["responses"] = [(200, [text_response("Native history received.")])]
+    # This old setting bounds restored material, not live request history.
+    ext = extension(tmp_path, context_window_tokens=2048, max_output_tokens=128)
+    try:
+        runner = await runner_for(ext, provider, sessions=sessions)
+        await run(runner, "Continue using the existing native history.")
+        assert len(provider["requests"]) == 1
+        sent = [
+            part["text"]
+            for content in provider["requests"][0]["contents"]
+            for part in content.get("parts", [])
+            if part.get("text") in expected
+        ]
+        assert sent == expected
+        assert provider["requests"][0]["config"]["max_output_tokens"] == 128
+    finally:
+        ext.close()
 
 
 @pytest.mark.asyncio
@@ -1603,16 +1652,18 @@ async def test_tool_result_receipt_is_durable_bounded_and_policy_filtered(
     provider["responses"] = [(200, [tool_response()]), (200, [text_response()])]
     try:
         runner = await runner_for(ext, provider, [write_artifact])
+        await run(runner)
         if case == "oversized":
-            # Persistence is bounded independently of live context admission.
-            # Preserve the native result; reject a model request whose required
-            # tool pair exceeds capacity instead of truncating it silently.
-            with pytest.raises(ext.long_task_plugin.core.ContractError) as error:
-                await run(runner)
-            assert error.value.code == ext.long_task_plugin.core.ErrorCode.BUDGET
-            assert len(provider["requests"]) == 1
-        else:
-            await run(runner)
+            # Recovery storage is bounded independently of live model input.
+            # Forward the complete native result without trimming or rejection.
+            assert len(provider["requests"]) == 2
+            tool_results = [
+                part["function_response"]["response"]
+                for content in provider["requests"][-1]["contents"]
+                for part in content.get("parts", [])
+                if part.get("function_response")
+            ]
+            assert tool_results == [outputs[case]]
         plugin = ext.long_task_plugin
         (attempt,) = [a for a in receipts(ext) if a.operation.kind.value == "tool"]
         assert attempt.receipt.outcome.value == "success"
