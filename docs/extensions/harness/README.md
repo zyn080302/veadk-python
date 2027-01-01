@@ -334,8 +334,33 @@ This control surface starts an independently supervised **host**, which may use
 transport. Registering `codex app-server` alone cannot reconnect an existing SDK
 stdio pipe. The host must restore its original thread/task identity, cancellation
 and remaining budgets, and reconcile uncertain writes before continuing.
-Registration state is currently in memory; a sidecar crash requires an external
-lifecycle owner. Do not expose process registration to model tools.
+Registration state is in memory by default. To retain registrations and reconnect
+the original worker after a Sidecar restart, use a runtime that supports both
+capabilities and configure:
+
+```python
+process_supervisor = {
+    "enabled": True,
+    "state_directory": str(Path(".harness-process-state").resolve()),
+    "reconnectable_processes": True,
+}
+config = config.model_copy(update={
+    "process_supervisor": ProcessSupervisorConfig(**process_supervisor),
+})
+```
+
+Import `ProcessSupervisorConfig` from
+`veadk.extensions.harness.sidecar_runtime`. Use a private, writable state directory
+and reuse it when the external lifecycle owner restarts the Sidecar. VeADK checks
+the requested capabilities in the runtime's discovery response and fails startup
+if they are absent; it does not silently downgrade to memory-only supervision.
+The optional fields are omitted when disabled for compatibility with older runtimes.
+
+Reconnection uses an additional local custodian process for each worker generation;
+it preserves the original deadline and restart count. It does not restart the
+Sidecar itself, reconnect native stdio, or recover across machine restarts. If the
+custodian is also lost, the result remains unknown instead of launching a duplicate.
+Do not expose process registration to model tools.
 
 `attach_pid` can register an existing same-user process on Linux with pidfd;
 other platforms reject attachment. Missing heartbeat never proves that an attached
@@ -347,5 +372,8 @@ reconciliation.
 Validation: `tests/extensions/harness/sidecar_runtime/test_process_supervisor.py`
 covers the public protocol. Set `VEADK_TEST_SIDECAR_COMMAND` to an independently
 installed runtime executable and run `test_process_supervisor_integration.py` for
-real IPC, SIGKILL recovery, preserved checkpoints, cancellation and shared deadlines.
+real IPC, SIGKILL recovery, preserved checkpoints, cancellation and shared deadlines,
+including Sidecar restart followed by worker failure, cancellation, expiry, and
+completion while the Sidecar was absent. These checks require a runtime that
+implements the requested durable registration and reconnection capabilities.
 These tests use local workers; they do not establish real-model task success.

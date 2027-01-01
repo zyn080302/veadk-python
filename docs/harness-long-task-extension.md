@@ -81,6 +81,24 @@ and execution interfaces. For Workflow nodes outside `sub_agents`, call
 `extension.bind_agent(agent)` on each selected LlmAgent before constructing the
 Workflow. Use `selected_agent_names=("research", "writer")` to scope the feature.
 
+In-process `AgentTool` delegation also inherits the caller's root task, call
+allowance, cancellation and original deadline. Its temporary session does not
+create a fresh allowance. This applies with `include_plugins=True` or `False`;
+the latter still omits other native plugin callbacks. The extension wraps the
+selected child model and tools without changing their schemas. Nested local
+AgentTools share the same root; unknown tool effects remain blocked until
+trusted reconciliation, and a closed delegation cannot authorize new sends.
+Rejected user-message persistence releases its invocation binding; late events
+cannot recreate a binding after the invocation has been cleaned up.
+`selected_agent_names` still limits which agents are protected. Remote A2A
+execution and arbitrary code that bypasses the public model/tool interfaces
+require a separate authenticated transport adapter and are not covered here.
+
+Custom `BaseLlm` implementations do not load the LiteLLM integration when bound
+or called. LiteLLM candidates load their adapter on demand and retain the same
+physical-send, retry and timeout controls. This avoids unrelated provider
+initialization in custom-model applications without changing their tool schemas.
+
 Managed Sidecar can coexist with the new independent plugin. The old
 `harness_long_run_control_plugin` guidance plugin is removed when long-task mode
 is enabled, avoiding two overlapping counters. Existing legacy plugin defaults

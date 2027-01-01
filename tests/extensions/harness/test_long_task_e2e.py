@@ -1171,8 +1171,10 @@ async def test_permit_io_does_not_refresh_original_deadline(
         max_model_attempts=1,
     )
     original = ext.long_task_plugin.prepare
+    invocation_ids = []
 
     def delayed_prepare(*args, **kwargs):
+        invocation_ids.append(args[0].invocation_id)
         result = original(*args, **kwargs)
         time.sleep(prepare_delay)
         return result
@@ -1195,12 +1197,13 @@ async def test_permit_io_does_not_refresh_original_deadline(
             assert attempts[0].receipt.result_ref == (
                 "not-dispatched:" + attempts[0].permit.attempt_id
             )
-            binding = next(iter(ext.long_task_plugin._bindings.values()))
+            assert len(invocation_ids) == 1
+            assert not ext.long_task_plugin._bindings
             status = ext.long_task_plugin.receipt_status(
                 user_id="user",
                 app_name="test_app",
                 session_id="session",
-                invocation_id=binding.invocation_id,
+                invocation_id=invocation_ids[0],
                 agent_name="worker",
             )
             assert status["physical_model_calls"] == 0

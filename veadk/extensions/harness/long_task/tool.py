@@ -22,6 +22,7 @@ import time
 
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.base_toolset import BaseToolset
+from google.adk.tools.agent_tool import AgentTool
 
 from .model import _bounded
 
@@ -49,11 +50,9 @@ class LongTaskTool(BaseTool):
 
     async def run_async(self, *, args, tool_context):
         plugin = self.plugin
-        binding = plugin._bindings.get(tool_context.invocation_id)
-        if binding is None:
-            raise RuntimeError(
-                "Tool used outside an authenticated long-task invocation"
-            )
+        # AgentTool may omit callbacks in its scratch Runner. Authentication
+        # still comes from the explicitly scoped in-process delegation.
+        binding = plugin.binding_for_tool(tool_context)
         c = plugin.core
         end = time.monotonic() + plugin.config.request_timeout_seconds
         operation_id = "tool-" + str(tool_context.function_call_id)
@@ -87,7 +86,14 @@ class LongTaskTool(BaseTool):
             )
         try:
             func = getattr(self.delegate, "func", None)
-            if func is not None and not inspect.iscoroutinefunction(func):
+            if isinstance(self.delegate, AgentTool):
+                with plugin.delegate_agent(binding, self.delegate.agent):
+                    result = await _bounded(
+                        self.delegate.run_async(args=args, tool_context=tool_context),
+                        remaining,
+                        plugin,
+                    )
+            elif func is not None and not inspect.iscoroutinefunction(func):
                 # A cancelled worker thread can still finish a side effect;
                 # the UNKNOWN receipt deliberately prevents automatic replay.
                 call = asyncio.to_thread(
@@ -95,9 +101,10 @@ class LongTaskTool(BaseTool):
                         self.delegate.run_async(args=args, tool_context=tool_context)
                     )
                 )
+                result = await _bounded(call, remaining, plugin)
             else:
                 call = self.delegate.run_async(args=args, tool_context=tool_context)
-            result = await _bounded(call, remaining, plugin)
+                result = await _bounded(call, remaining, plugin)
         except BaseException as error:
             plugin.report(
                 binding,

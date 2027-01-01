@@ -382,6 +382,20 @@ def start_harness_sidecar(
                 != spec.env["HARNESS_PROCESS_SUPERVISOR_SOCKET"]
             ):
                 raise HarnessSidecarError("Process supervisor discovery is unavailable")
+            if (
+                resolved.process_supervisor.state_directory is not None
+                and supervision.get("durable_registration") is not True
+            ):
+                raise HarnessSidecarError(
+                    "Durable process registration capability is unavailable"
+                )
+            if (
+                resolved.process_supervisor.reconnectable_processes
+                and supervision.get("reconnectable_processes") is not True
+            ):
+                raise HarnessSidecarError(
+                    "Process reconnection capability is unavailable"
+                )
         if spec.status == "error" or (
             spec.status == "degraded" and not resolved.fail_open
         ):

@@ -58,6 +58,19 @@ SQLite 使用独立持久文件。PostgreSQL 配置 `postgres_dsn_env` 环境变
 `selected_agent_names` 可只保护指定节点。新插件允许和 managed Sidecar 共存；
 启用时移除旧 `harness_long_run_control_plugin`，避免重复 guidance 和计数。
 
+同进程 `AgentTool` 委派继承调用方的根任务、调用次数上限、取消状态和原截止，
+不会因临时 session 获得新的额度。`include_plugins=True` 或 `False` 均适用；
+后者仍不执行其他原生插件回调。增强层包装选中的子模型和工具执行接口，不修改
+其 schema。多层本地 AgentTool 共享同一根任务；未知工具副作用须先可信对账，
+已结束的委派不能再申请发送许可。`selected_agent_names` 仍决定保护范围。
+用户消息持久化被拒绝时会释放该次运行的绑定；运行清理后到达的迟到事件不会重建绑定。
+远端 A2A 和绕过公开模型/工具接口的任意执行代码需要单独的可信传输适配，
+不在此项覆盖范围内。
+
+自定义 `BaseLlm` 在绑定和调用时不会加载未使用的 LiteLLM 集成；LiteLLM 候选
+按需加载适配器，保留相同的实际发送、重试和超时控制。这避免自定义模型应用承担
+无关 Provider 的初始化开销，不改变工具 schema。
+
 ## 真实执行边界
 
 插件在公开 BaseLlm 和工具执行接口取得/消费许可，再进行实际 I/O。模型有唯一

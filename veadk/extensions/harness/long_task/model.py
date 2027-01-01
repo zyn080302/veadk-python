@@ -17,13 +17,29 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from typing import Any
 
 from google.adk.models.base_llm import BaseLlm
 from google.genai import types
 
-from .litellm import LongTaskLiteLLMClient, SendAttempt, advance, candidate_limits
+
+def _is_litellm(candidate):
+    # A LiteLlm instance already implies its defining module was loaded. Avoid
+    # importing that provider stack for unrelated custom BaseLlm implementations.
+    module = sys.modules.get("google.adk.models.lite_llm")
+    return module is not None and isinstance(candidate, module.LiteLlm)
+
+
+def prepare_model_candidate(candidate):
+    if not isinstance(candidate, BaseLlm):
+        raise TypeError("model_candidates must contain trusted BaseLlm instances")
+    if _is_litellm(candidate):
+        from .litellm import prepare_candidate
+
+        return prepare_candidate(candidate)
+    return candidate
 
 
 async def _bounded(awaitable, timeout, plugin):
@@ -62,6 +78,7 @@ class LongTaskModel(BaseLlm):
     delegate: BaseLlm
     candidates: tuple[BaseLlm, ...] = ()
     plugin: Any
+    agent_name: str = ""
 
     @property
     def capabilities(self):
@@ -83,9 +100,17 @@ class LongTaskModel(BaseLlm):
         retry = c.RetryPolicy(max_attempts=config.max_model_attempts)
         for number in range(1, config.max_model_attempts + 1):
             delegate = candidates[min(number - 1, len(candidates) - 1)]
-            cap, request_seconds = candidate_limits(
-                delegate, maximum, config.request_timeout_seconds
-            )
+            is_lite = _is_litellm(delegate)
+            cap, request_seconds = maximum, config.request_timeout_seconds
+            if is_lite:
+                from .litellm import (
+                    LongTaskLiteLLMClient,
+                    SendAttempt,
+                    advance,
+                    candidate_limits,
+                )
+
+                cap, request_seconds = candidate_limits(delegate, cap, request_seconds)
             task = plugin.refresh(binding)
             remaining = min(request_seconds, task.spec.deadline_at - time.time())
             if remaining <= 0:
@@ -100,7 +125,6 @@ class LongTaskModel(BaseLlm):
             reserve = c.Budget(model_calls=1, tokens=input_bytes + cap)
             # ADK LiteLLM consumes these public HTTP options at its actual
             # completion boundary. Native GenAI counts the initial attempt.
-            is_lite = any(t.__name__ == "LiteLlm" for t in type(delegate).__mro__)
             options = attempt_request.config.http_options or types.HttpOptions()
             options.timeout = max(1, int(remaining * 1000))
             options.retry_options = types.HttpRetryOptions(attempts=0 if is_lite else 1)
@@ -112,6 +136,7 @@ class LongTaskModel(BaseLlm):
                 payload=attempt_request.model_dump(mode="json", exclude={"tools_dict"}),
                 reserve=reserve,
                 max_output_tokens=cap,
+                agent_name=self.agent_name or None,
             )
             # Durable permission I/O consumes the same original deadline.
             # Recheck after consumption, before creating the physical sender.
@@ -136,7 +161,7 @@ class LongTaskModel(BaseLlm):
             client = getattr(delegate, "llm_client", None)
             send_attempt = (
                 SendAttempt(client, cap, end)
-                if isinstance(client, LongTaskLiteLLMClient)
+                if is_lite and isinstance(client, LongTaskLiteLLMClient)
                 else None
             )
             if (type(delegate).__module__, type(delegate).__name__) == (
@@ -164,7 +189,11 @@ class LongTaskModel(BaseLlm):
                         raise TimeoutError("Model request total deadline exceeded")
                     try:
                         response = await _bounded(
-                            advance(iterator, send_attempt), timeout, plugin
+                            advance(iterator, send_attempt)
+                            if send_attempt is not None
+                            else anext(iterator),
+                            timeout,
+                            plugin,
                         )
                     except StopAsyncIteration:
                         break
