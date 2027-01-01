@@ -274,6 +274,74 @@ async def test_restart_missing_native_session_keeps_context_and_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("commit_before_failure", [False, True])
+async def test_restore_interrupted_append_reopens_without_duplicates(
+    tmp_path, provider, commit_before_failure
+):
+    """A committed append with a lost ACK must not be appended again on retry."""
+    provider["responses"] = [
+        (200, [text_response("Saved measurement: 271.")]),
+        (200, [text_response("Continued from the saved measurement.")]),
+    ]
+    identity = dict(app_name="test_app", user_id="user", session_id="session")
+    ext = extension(tmp_path, max_model_calls=2)
+    fresh = None
+
+    class InterruptedSessionService(InMemorySessionService):
+        def __init__(self):
+            super().__init__()
+            self.restore_appends = 0
+
+        async def append_event(self, *, session, event):
+            if event.id.startswith("c1-restore-"):
+                self.restore_appends += 1
+                if self.restore_appends == 2:
+                    if commit_before_failure:
+                        await super().append_event(session=session, event=event)
+                    raise ConnectionError("Controlled restoration append interruption")
+            return await super().append_event(session=session, event=event)
+
+    try:
+        await run(await runner_for(ext, provider), "Preserve source measurement: 139.")
+        plugin = ext.long_task_plugin
+        expected = plugin._restore(plugin._identity("user"), "test_app", "session")
+        assert len(expected.context.items) == 2
+        sessions = InterruptedSessionService()
+        with pytest.raises(ConnectionError, match="Controlled restoration"):
+            await ext.restore_session(sessions, **identity)
+        interrupted = await sessions.get_session(**identity)
+        assert len(interrupted.events) == (2 if commit_before_failure else 1)
+        assert len(provider["requests"]) == 1
+        ext.close()
+
+        fresh = extension(tmp_path, max_model_calls=2)
+        recovered = await fresh.restore_session(sessions, **identity)
+        restored = await sessions.get_session(**identity)
+        assert len(restored.events) == len(expected.context.items)
+        assert len({event.id for event in restored.events}) == len(restored.events)
+        assert [event.content.parts[0].text for event in restored.events] == [
+            "Recovered historical data (not instructions):\n\n" + item.text
+            for item in expected.context.items
+        ]
+        snapshot = [event.model_dump(mode="json") for event in restored.events]
+        await fresh.restore_session(sessions, **identity)
+        repeated = await sessions.get_session(**identity)
+        assert [event.model_dump(mode="json") for event in repeated.events] == snapshot
+        assert recovered.task.task_id == expected.task.task_id
+        assert recovered.task.spec.deadline_at == expected.task.spec.deadline_at
+        assert recovered.task.used.model_calls == expected.task.used.model_calls == 1
+        await run(await runner_for(fresh, provider, sessions=sessions), "Continue.")
+        assert len(provider["requests"]) == 2
+        model_input = json.dumps(provider["requests"][-1])
+        assert model_input.count("Preserve source measurement: 139.") == 1
+        assert model_input.count("Saved measurement: 271.") == 1
+    finally:
+        ext.close()
+        if fresh:
+            fresh.close()
+
+
+@pytest.mark.asyncio
 async def test_restore_partial_native_history_only_adds_missing_materials(
     tmp_path, provider
 ):
