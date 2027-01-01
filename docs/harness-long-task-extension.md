@@ -130,6 +130,49 @@ unscoped LLM compactor: an out-of-invocation model send is rejected. Native hist
 is retained while the model sees the selected view; no new summary-model cost is
 introduced.
 
+## Codex runtime
+
+With Codex SDK 0.180.0, a selected `Agent(runtime="codex")` uses the independently
+installed core's `CodexResponsesGateway` at the actual Responses HTTP boundary.
+Configure `CodexRuntimeConfig(model_transport="direct")` and a Responses endpoint.
+The normal `App`/`Runner` plugin registration above is sufficient; no Codex source
+modification or private SDK import is required. The core wheel must include
+`long_task_adapters.codex_responses` and `long_task_core.codex_task_host`.
+
+Each physical send consumes the original task's model/token budget and enforces
+`max_output_tokens` upstream. The request deadline is at most
+`request_timeout_seconds`, with a connect bound of `min(5, request_timeout_seconds)`
+and first-byte/idle bounds of `idle_timeout_seconds`. The invocation also inherits
+the smaller of its configured turn deadline and the remaining root deadline.
+Recreating the Extension does not reset these budgets or its task ID. Unknown
+usage/effects block further sends until trusted reconciliation. Receipt status
+includes the actual Codex model sends for the owning invocation and agent.
+An exhausted model-call budget is rejected before launching another Codex
+process; the atomic gateway check still protects each send against races.
+Guarded ADK tools retain their original declarations for Codex MCP discovery,
+so actual business calls pass through the same durable tool budget and receipts.
+
+This route disables Codex's request/stream retries and does not use the ADK model's
+`max_model_attempts` or fallback candidates. Native Codex continues to own context
+and compaction; this adapter adds no summary-model calls or compaction frequency.
+The per-invocation gateway is closed with the turn, so its Codex process is not
+parked in the warm pool; durable native thread restoration remains available.
+Provider credentials stay in the host, while an invocation-scoped local token
+is excluded from model-launched shell environments. Unconfirmed cleanup retains
+the authority for late settlement and reports failure.
+On POSIX hosts the SDK's public launch override runs a bundled process-group
+launcher. It preserves native stdio and arguments, and reclaims background Git
+children on normal exit, termination or host loss. Its bounded TERM/KILL cleanup
+takes at most 1.2 seconds inside the SDK's existing two-second close window.
+This launcher does not restart a killed host; Sidecar owns that registration.
+
+The chat-completions shim is not covered by this adapter. Selecting long-task
+protection with that transport raises an explicit configuration error before
+model dispatch; it never silently bypasses enforcement. Custom provider headers
+must satisfy the standalone gateway's supported header contract. Process restart
+and business-effect reconciliation still require the registered Sidecar host and
+the application's trusted readback respectively.
+
 ## Restart and old session ID
 
 Before calling Runner, a host upgrading to a fresh native SessionService uses:
@@ -182,14 +225,20 @@ remote sender. It applies to the configured `task_key`; rotating that trusted ke
 creates a distinct task and is not a deletion bypass available to clients.
 
 The `material_filter(text, role)` host callback can redact or reject persistence
-by returning `None`. Private thought parts and tool bodies are never saved by
-this adapter. A conservative default refuses recognizable credential assignments
+by returning `None`. Private thought parts are never saved. After a synchronous
+tool completes, the adapter persists its JSON result (at most 65,536 UTF-8 bytes)
+with a source reference before the next model request. The same host filter is
+applied with role `tool`; rejected, unsupported and oversized results have an
+explicit omission marker. This limit bounds recovery storage, not live model
+input: an oversized required tool pair still fails context admission without
+silently truncating its result. A conservative default refuses recognizable credential assignments
 and private-key markers. That heuristic is not a universal credential scrubber;
 the host remains responsible for authorizing persisted material. Previously
 confirmed public text remains available after later model/tool failures, but
 failed drafts and physical receipts do not mark the task successfully completed.
-A final-event material storage failure preserves the confirmed answer for native
-delivery and reports `material_storage_unavailable`. If model receipt settlement
+A material storage failure preserves confirmed tool results or final text for
+native delivery and reports `material_storage_unavailable`; a successful tool
+receipt does not by itself prove recovery material was saved. If model receipt settlement
 fails with a storage error after a confirmed final response and sender closure,
 only pure text is delivered; the unresolved attempt remains `DISPATCHING`, status
 is `degraded` / `needs_reconciliation`, and later sends are blocked until trusted
@@ -256,8 +305,26 @@ cloud-model quality benchmark.
 The mandatory optional-component gate is
 `python scripts/check_long_task_extension.py --core-wheel <wheel> --sha256 <digest>`.
 Set `C1_E2E_POSTGRES_DSN` to an isolated test database in the local process. The
-gate verifies the installed core against the exact wheel, requires PostgreSQL,
-runs the actual Runner/loopback HTTP/tool tests and rejects skips. It does not
+`VEADK_TEST_SIDECAR_COMMAND` must name the separately installed Sidecar runtime.
+The gate verifies the installed core against the exact wheel, requires PostgreSQL,
+runs actual Runner/loopback HTTP/tools, Codex 0.180.0 budget and history tests,
+and registered host SIGKILL recovery with preserved budget and no repeated
+business write. It rejects skips. The model responses are deterministic local
+fixtures; these checks do not measure cloud-model success rates. It does not
 fetch private packages. Generic public CI can omit this optional distribution;
 that is explicitly not evidence that long-task integration passed. Release this
 feature only with the dedicated gate result and exact wheel/source hashes.
+
+
+The guarded-host crash tests distinguish a committed turn from an in-flight
+model dispatch. A completed turn can resume from its durable receipt. If the
+host dies before a model receipt is settled, the preserved reservation remains
+unknown and the next host must obtain trusted reconciliation before sending
+again; restarting the process alone is not task recovery. Do not count that
+fail-closed result as a successful substantive reply.
+
+Use Sidecar 0.1.7 or newer with the launch override: its group cleanup waits for
+surviving launchers even after the host exits. Monitor-triggered cleanup is
+bounded by two seconds (previously one), with up to 1.3 seconds for TERM and a
+0.5-second KILL reserve; unregister and global shutdown retain their two/five
+second limits. Task deadlines and model budgets are never reset by this grace.

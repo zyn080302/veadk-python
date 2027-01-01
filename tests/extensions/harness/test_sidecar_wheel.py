@@ -77,6 +77,7 @@ def test_wheel_owns_sidecar_runtime_without_sdk_namespace_overlap(
         "mcp_client.py",
         "mcp_loopback_proxy.py",
         "mcp_upstream_proxy.py",
+        "process_supervisor.py",
         "profiles.py",
         "runtime_components.py",
         "runtime_gateway_proxy.py",

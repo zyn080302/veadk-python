@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import threading
@@ -34,6 +35,27 @@ from collections.abc import Awaitable, Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+
+_AGENT_INSTRUCTION = "Synthetic tool workload. Answer briefly."
+
+
+def instruction_metrics(messages: list[dict]) -> dict:
+    """Measure privileged instruction retention without logging their contents."""
+    developer = [item for item in messages if item.get("role") == "developer"]
+    texts = [
+        "\n".join(part.get("text", "") for part in item.get("content", []))
+        for item in developer
+    ]
+    return {
+        "developer_messages": len(developer),
+        "developer_fingerprints": [
+            hashlib.sha256(text.encode()).hexdigest() for text in texts
+        ],
+        "agent_instruction_occurrences": sum(
+            text.count(_AGENT_INSTRUCTION) for text in texts
+        ),
+    }
 
 
 async def bounded_batch_lookup(
@@ -96,9 +118,7 @@ class _Model:
                 backend.rows.append(
                     {
                         "request_bytes": len(raw),
-                        "developer_messages": sum(
-                            i.get("role") == "developer" for i in messages
-                        ),
+                        **instruction_metrics(messages),
                         "reset_warnings": sum(
                             "your working directory was reset" in p.get("text", "")
                             for i in messages
@@ -281,7 +301,7 @@ async def run_case(
         agent = Agent(
             name="tool_bench",
             runtime="codex",
-            instruction="Synthetic tool workload. Answer briefly.",
+            instruction=_AGENT_INSTRUCTION,
             model_name="scripted-tool-model",
             model_api_base=backend.url,
             model_api_key="synthetic-model-key",
@@ -338,6 +358,17 @@ async def run_case(
                     "reuse_outcome": outcomes[start_outcomes:][-1],
                     "request_bytes": requests[0]["request_bytes"],
                     "developer_messages": requests[0]["developer_messages"],
+                    "instruction_requests": [
+                        {
+                            key: request[key]
+                            for key in (
+                                "developer_messages",
+                                "developer_fingerprints",
+                                "agent_instruction_occurrences",
+                            )
+                        }
+                        for request in requests
+                    ],
                     "reset_warnings": requests[0]["reset_warnings"],
                     "correct": sorted(reads[start_reads:]) == expected_reads
                     and text[-1:] == [f"ok-{index}"]

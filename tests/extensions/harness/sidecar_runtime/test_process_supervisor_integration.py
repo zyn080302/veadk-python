@@ -8,6 +8,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -238,5 +239,346 @@ def test_installed_runtime_restores_real_codex_host_session(binding, tmp_path):
             client.unregister(process_id)
         except Exception:
             pass  # The lifecycle fixture still owns and closes the sidecar.
+        backend.server.shutdown()
+        backend.server.server_close()
+
+
+@pytest.mark.codex_smoke
+def test_installed_runtime_restores_guarded_codex_task(binding, tmp_path):
+    """A registered host resumes a committed task with one shared core budget."""
+    if os.getenv("CODEX_RUN_SMOKE") != "1":
+        pytest.skip("requires real Codex SDK smoke opt-in")
+    pytest.importorskip("long_task_adapters.codex_responses")
+    fixture_path = (
+        Path(__file__).resolve().parents[3]
+        / "runtime/codex/test_codex_crash_recovery_smoke.py"
+    )
+    module_spec = importlib.util.spec_from_file_location(
+        "guarded_codex_fixture", fixture_path
+    )
+    fixture = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(fixture)
+    backend = fixture._Backend()
+    backend.mode = "book_then_answer"
+    backend.answer = "Booking BOOKED-42 confirmed for two guests."
+    child = tmp_path / "guarded_host.py"
+    child.write_text(r'''
+import asyncio, json, os, sys
+from pathlib import Path
+from google.adk.runners import Runner
+from google.adk.sessions import DatabaseSessionService
+from google.genai import types
+from veadk import Agent
+from veadk.extensions.harness import HarnessExtension, LongTaskConfig
+from veadk.runtime.codex.config import CodexRuntimeConfig
+from veadk.runtime.codex.runtime import shutdown_codex_runtime
+
+root, url = Path(sys.argv[1]), sys.argv[2]
+generation = int(os.environ['HARNESS_PROCESS_GENERATION'])
+
+def book_table(guests: int) -> dict:
+    """Book a table for the requested number of guests."""
+    with (root / 'bookings.txt').open('a') as stream:
+        stream.write(str(guests) + '\n')
+    return {'confirmation': 'BOOKED-42'}
+
+async def main():
+    sessions = DatabaseSessionService(db_url='sqlite+aiosqlite:///' + str(root / 'session.db'))
+    if await sessions.get_session(app_name='guard', user_id='user', session_id='session') is None:
+        await sessions.create_session(app_name='guard', user_id='user', session_id='session')
+    ext = HarnessExtension(enabled=False, components=[], long_task=LongTaskConfig(
+        enabled=True, tenant_id='local-test', sqlite_path=str(root / 'task.db'),
+        max_model_calls=4, max_tool_calls=2, max_tokens=262144, max_output_tokens=128,
+        task_timeout_seconds=90, request_timeout_seconds=15, idle_timeout_seconds=5))
+    agent = Agent(name='guard_agent', instruction='Complete the booking and report its confirmation.',
+        runtime='codex', model_name='veadk-codex-probe-model', model_api_base=url,
+        model_api_key='probe-key', model_api_key_name='', tools=[book_table],
+        codex_runtime_config=CodexRuntimeConfig(model_transport='direct',
+            reasoning_effort='minimal', turn_timeout_seconds=30))
+    runner = Runner(app_name='guard', agent=agent, session_service=sessions, plugins=ext.plugins())
+    try:
+        answer = []
+        text = 'Book a table for two.' if generation == 1 else 'Report the saved booking without booking it again.'
+        async for event in runner.run_async(user_id='user', session_id='session',
+                new_message=types.Content(role='user', parts=[types.Part(text=text)])):
+            assert not event.error_code, 'codex_turn_failed'
+            if not event.partial and event.content:
+                answer.extend(p.text for p in event.content.parts or [] if p.text and not p.thought)
+        task = ext.long_task_plugin._task(ext.long_task_plugin._identity('user'), 'guard', 'session')
+        history = await sessions.get_session(app_name='guard', user_id='user', session_id='session')
+        texts = [p.text for e in history.events if e.author == 'guard_agent' and e.content
+                 for p in e.content.parts or [] if p.text and not p.thought]
+        state = {'task_id': task.task_id, 'deadline_at': task.spec.deadline_at,
+            'model_calls': task.used.model_calls, 'tool_calls': task.used.tool_calls,
+            'generation': generation, 'answer': '\n'.join(answer), 'history': texts}
+        (root / ('checkpoint.json' if generation == 1 else 'result.json')).write_text(json.dumps(state))
+        if generation == 1:
+            await asyncio.sleep(50)
+    finally:
+        await shutdown_codex_runtime()
+        ext.close()
+
+asyncio.run(asyncio.wait_for(main(), 70))
+''')
+    client = binding.process_supervisor
+    process_id = "guarded-codex-task"
+    launch = spec(
+        tmp_path,
+        process_id=process_id,
+        argv=[sys.executable, "-I", "-B", str(child), str(tmp_path), backend.url],
+        max_runtime_seconds=90,
+        backoff_seconds=0.1,
+        env_names=["PATH"],
+    )
+    try:
+        first = client.register(launch)
+        until = time.monotonic() + 45
+        checkpoint = tmp_path / "checkpoint.json"
+        while not checkpoint.exists():
+            assert time.monotonic() < until, "first committed turn was not saved"
+            assert client.status(process_id)["state"] in {"starting", "running"}
+            time.sleep(0.05)
+        before = json.loads(checkpoint.read_text())
+        assert before["model_calls"] == 2 and before["tool_calls"] == 1
+        assert before["answer"] == backend.answer
+        backend.mode = "answer"
+        dispatched_before_kill = len(backend.bodies)
+        os.kill(first["pid"], signal.SIGKILL)
+        until = time.monotonic() + 40
+        while True:
+            final = client.status(process_id)
+            if final["state"] not in {"starting", "running", "backoff"}:
+                break
+            assert time.monotonic() < until, "registered host did not recover"
+            time.sleep(0.05)
+        assert final["state"] == "completed"
+        assert final["generation"] == 2 and final["restarts"] == 1
+        after = json.loads((tmp_path / "result.json").read_text())
+        assert after["task_id"] == before["task_id"]
+        assert after["deadline_at"] == before["deadline_at"]
+        assert after["model_calls"] == len(backend.bodies) == 3
+        assert after["tool_calls"] == 1
+        assert after["answer"] == backend.answer
+        assert after["history"].count(backend.answer) == 2
+        assert (tmp_path / "bookings.txt").read_text().splitlines() == ["2"]
+        assert backend.tool_calls == 1
+        assert "BOOKED-42" in "\n".join(backend.bodies[dispatched_before_kill:])
+        assert all(
+            json.loads(body)["max_output_tokens"] == 128 for body in backend.bodies
+        )
+        assert client.register(launch)["state"] == "completed"
+    finally:
+        client.unregister(process_id)
+        backend.server.shutdown()
+        backend.server.server_close()
+
+
+@pytest.mark.codex_smoke
+def test_installed_guarded_codex_inflight_crash_keeps_unknown_without_replay(
+    binding, tmp_path
+):
+    """Verify in-flight cleanup and conservative recovery, not task completion."""
+    if os.getenv("CODEX_RUN_SMOKE") != "1":
+        pytest.skip("requires real Codex SDK smoke opt-in")
+    pytest.importorskip("long_task_adapters.codex_responses")
+    fixture_path = (
+        Path(__file__).resolve().parents[3]
+        / "runtime/codex/test_codex_crash_recovery_smoke.py"
+    )
+    module_spec = importlib.util.spec_from_file_location(
+        "inflight_fixture", fixture_path
+    )
+    fixture = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(fixture)
+    backend = fixture._Backend()
+    backend.mode = "book_then_answer"
+    waiting, release = threading.Event(), threading.Event()
+    handler = backend.server.RequestHandlerClass
+
+    class PausedResponse(handler):
+        def _send(self, content_type, data):
+            if content_type == "text/event-stream" and len(backend.bodies) == 2:
+                waiting.set()
+                release.wait(20)
+            try:
+                super()._send(content_type, data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The registered host is deliberately killed mid-request.
+
+    backend.server.RequestHandlerClass = PausedResponse
+    child = tmp_path / "inflight_host.py"
+    child.write_text(r'''
+import asyncio, json, os, sys
+from pathlib import Path
+from google.adk.runners import Runner
+from google.adk.sessions import DatabaseSessionService
+from google.genai import types
+from veadk import Agent
+from veadk.extensions.harness import HarnessExtension, LongTaskConfig
+from veadk.runtime.codex.config import CodexRuntimeConfig
+from veadk.runtime.codex.runtime import shutdown_codex_runtime
+from long_task_core import ContractError
+
+root, url = Path(sys.argv[1]), sys.argv[2]
+generation = int(os.environ['HARNESS_PROCESS_GENERATION'])
+def book_table(guests: int) -> dict:
+    """Book a table for the requested number of guests."""
+    with (root / 'bookings.txt').open('a') as stream:
+        stream.write(str(guests) + '\n')
+    return {'confirmation': 'BOOKED-42'}
+async def main():
+    sessions = DatabaseSessionService(db_url='sqlite+aiosqlite:///' + str(root/'session.db'))
+    if await sessions.get_session(app_name='guard', user_id='user', session_id='session') is None:
+        await sessions.create_session(app_name='guard', user_id='user', session_id='session')
+    ext = HarnessExtension(enabled=False, components=[], long_task=LongTaskConfig(
+        enabled=True, tenant_id='local-test', sqlite_path=str(root/'task.db'),
+        max_model_calls=4, max_tool_calls=2, max_tokens=262144, max_output_tokens=128,
+        task_timeout_seconds=90, request_timeout_seconds=15, idle_timeout_seconds=5))
+    plugin = ext.long_task_plugin
+    identity = plugin._identity('user')
+    def snapshot():
+        task = plugin._task(identity, 'guard', 'session')
+        return {'task_id':task.task_id, 'deadline_at':task.spec.deadline_at,
+            'used':task.used.model_calls, 'reserved':task.reserved.model_calls}
+    agent = Agent(name='guard_agent', runtime='codex', instruction='Book once and report.',
+        model_name='veadk-codex-probe-model', model_api_base=url,
+        model_api_key='probe-key', model_api_key_name='', tools=[book_table],
+        codex_runtime_config=CodexRuntimeConfig(model_transport='direct',
+            reasoning_effort='minimal', turn_timeout_seconds=30))
+    runner = Runner(app_name='guard', agent=agent, session_service=sessions, plugins=ext.plugins())
+    before = snapshot() if generation > 1 else None
+    recovery = await ext.restore_session(sessions, app_name='guard', user_id='user', session_id='session') if generation > 1 else None
+    recovery_text = '\n'.join(item.text for item in recovery.context.items) if recovery else ''
+    failure_code = None
+    try:
+        async for event in runner.run_async(user_id='user', session_id='session',
+                new_message=types.Content(role='user', parts=[types.Part(text='Book for two.')])):
+            if event.error_code:
+                # CodexRuntime may deliver the contract rejection as an error
+                # event. Assert its actual cause, never nonempty output alone.
+                assert event.error_code == 'ContractError'
+                assert (event.error_message or '').startswith('needs_reconciliation')
+                assert failure_code is None
+                failure_code = 'needs_reconciliation'
+            else:
+                assert not event.is_final_response(), 'unresolved dispatch completed'
+    except ContractError as error:
+        failure_code = error.code.value
+    finally:
+        await shutdown_codex_runtime()
+        ext.close()
+    if failure_code:
+        assert generation == 2
+        # Reopen only the local authority after the runtime has shut down.
+        ext = HarnessExtension(enabled=False, components=[], long_task=ext.long_task_plugin.config)
+        plugin = ext.long_task_plugin
+        (root/'result.json').write_text(json.dumps({
+            'error':failure_code, 'before':before, 'after':snapshot(), 'recovery_text':recovery_text}))
+        ext.close()
+    else:
+        raise AssertionError('unresolved dispatch unexpectedly completed')
+try:
+    asyncio.run(asyncio.wait_for(main(), 60))
+except Exception as error:
+    import traceback
+    (root / 'failure.json').write_text(json.dumps({
+        'type':type(error).__name__, 'code':str(getattr(error, 'code', '')),
+        'frames':[(Path(f.filename).name, f.name, f.lineno)
+                  for f in traceback.extract_tb(error.__traceback__)]}))
+    raise
+''')
+    client = binding.process_supervisor
+    process_id = "guarded-inflight-task"
+    launch = spec(
+        tmp_path,
+        process_id=process_id,
+        argv=[sys.executable, "-I", "-B", str(child), str(tmp_path), backend.url],
+        max_restarts=1,
+        max_runtime_seconds=80,
+        env_names=["PATH"],
+    )
+    try:
+        first = client.register(launch)
+        assert waiting.wait(35), "model request never reached the fault barrier"
+        assert len(backend.bodies) == 2
+        from veadk.extensions.harness import HarnessExtension, LongTaskConfig
+
+        authority = HarnessExtension(
+            enabled=False,
+            components=[],
+            long_task=LongTaskConfig(
+                enabled=True,
+                tenant_id="local-test",
+                sqlite_path=str(tmp_path / "task.db"),
+            ),
+        )
+        try:
+            plugin = authority.long_task_plugin
+            attempts = plugin.receipts(
+                user_id="user", app_name="guard", session_id="session"
+            )
+            (tool,) = [a for a in attempts if a.operation.kind.value == "tool"]
+            material = plugin.lifecycle.get_material(
+                plugin._identity("user"), tool.permit.task_id, tool.receipt.result_ref
+            )
+            assert "BOOKED-42" in material.content
+        finally:
+            authority.close()
+        # Capture identities only, without command arguments or environment.
+        rows = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.splitlines()
+        owned = {first["pid"]}
+        identities = {}
+        while True:
+            added = False
+            for row in rows:
+                pid, parent, born = row.strip().split(maxsplit=2)
+                if int(parent) in owned and int(pid) not in owned:
+                    owned.add(int(pid))
+                    identities[int(pid)] = born
+                    added = True
+            if not added:
+                break
+        assert len(identities) >= 2, "real launcher/Codex child chain was not observed"
+        os.kill(first["pid"], signal.SIGKILL)
+        until = time.monotonic() + 30
+        while (final := client.status(process_id))["state"] in {
+            "running",
+            "starting",
+            "backoff",
+        }:
+            assert time.monotonic() < until
+            time.sleep(0.05)
+        failure = tmp_path / "failure.json"
+        assert final["state"] == "completed" and final["generation"] == 2, (
+            json.loads(failure.read_text()) if failure.exists() else final
+        )
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["error"] == "needs_reconciliation"
+        assert "BOOKED-42" in result["recovery_text"]
+        assert result["before"] == result["after"]
+        assert result["after"]["used"] == 1 and result["after"]["reserved"] == 1
+        assert (tmp_path / "bookings.txt").read_text().splitlines() == ["2"]
+        assert backend.tool_calls == 1 and len(backend.bodies) == 2
+        rows = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,stat=,lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.splitlines()
+        for row in rows:
+            pid, status, born = row.strip().split(maxsplit=2)
+            assert not (
+                identities.get(int(pid)) == born and not status.startswith("Z")
+            ), "old Codex generation still executing after recovery"
+    finally:
+        client.unregister(process_id)
+        release.set()
         backend.server.shutdown()
         backend.server.server_close()

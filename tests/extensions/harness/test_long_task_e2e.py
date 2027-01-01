@@ -41,6 +41,27 @@ pytest.importorskip(
 )
 
 
+def test_tool_guard_preserves_discovery_contract():
+    from google.adk.tools.function_tool import FunctionTool
+    from veadk.extensions.harness.long_task.tool import LongTaskTool
+
+    def book_table(guests: int) -> dict:
+        """Book a table for the requested number of guests."""
+        return {"guests": guests}
+
+    delegate = FunctionTool(book_table)
+    guarded = LongTaskTool(delegate, None)
+    assert guarded._get_declaration() == delegate._get_declaration()
+    declaration = guarded._get_declaration()
+    if declaration.parameters_json_schema is not None:
+        assert (
+            declaration.parameters_json_schema["properties"]["guests"]["type"]
+            == "integer"
+        )
+    else:
+        assert declaration.parameters.properties["guests"].type == "INTEGER"
+
+
 class LocalProvider(BaseLlm):
     endpoint: str
 
@@ -1487,6 +1508,120 @@ async def test_receipt_storage_failure_preserves_only_confirmed_text(
         assert error.value.code == ext.long_task_plugin.core.ErrorCode.UNKNOWN
         assert len(provider["requests"]) == 1
         assert writes == []
+    finally:
+        ext.long_task_plugin.store._db.set_authorizer(None)
+        ext.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "quoted-secret", "oversized", "filtered"])
+async def test_tool_result_receipt_is_durable_bounded_and_policy_filtered(
+    tmp_path, provider, case
+):
+    outputs = {
+        "valid": {"confirmation": "CONFIRMED-LOCAL", "count": 2},
+        "quoted-secret": {"password": "synthetic-private-value"},
+        "oversized": {"result": "界" * 24000},
+        "filtered": {"confirmation": "withheld-by-host"},
+    }
+
+    def write_artifact(value: str) -> dict:
+        """Return a synthetic result for the requested value."""
+        return outputs[case]
+
+    ext = extension(
+        tmp_path,
+        material_filter=(
+            (lambda text, role: None if role == "tool" else text)
+            if case == "filtered"
+            else None
+        ),
+    )
+    provider["responses"] = [(200, [tool_response()]), (200, [text_response()])]
+    try:
+        runner = await runner_for(ext, provider, [write_artifact])
+        if case == "oversized":
+            # Persistence is bounded independently of live context admission.
+            # Preserve the native result; reject a model request whose required
+            # tool pair exceeds capacity instead of truncating it silently.
+            with pytest.raises(ext.long_task_plugin.core.ContractError) as error:
+                await run(runner)
+            assert error.value.code == ext.long_task_plugin.core.ErrorCode.BUDGET
+            assert len(provider["requests"]) == 1
+        else:
+            await run(runner)
+        plugin = ext.long_task_plugin
+        (attempt,) = [a for a in receipts(ext) if a.operation.kind.value == "tool"]
+        assert attempt.receipt.outcome.value == "success"
+        material = plugin.lifecycle.get_material(
+            plugin._identity("user"), attempt.permit.task_id, attempt.receipt.result_ref
+        )
+        assert material.source_ref == "tool-result:" + attempt.permit.attempt_id
+        assert len(material.content.encode()) < 66000
+        if case == "valid":
+            assert '"confirmation": "CONFIRMED-LOCAL"' in material.content
+            assert '"count": 2' in material.content
+        elif case == "oversized":
+            assert "omitted" in material.content and "界" not in material.content
+        else:
+            assert "withheld" in material.content
+            assert "synthetic-private-value" not in material.content
+            assert "withheld-by-host" not in material.content
+        recovered = await ext.restore_session(
+            InMemorySessionService(),
+            app_name="test_app",
+            user_id="user",
+            session_id="session",
+        )
+        (item,) = [
+            item
+            for item in recovered.context.items
+            if item.reference == attempt.permit.task_id + "/" + material.reference
+        ]
+        assert item.text == (
+            "Source: " + item.reference + "\nHistorical role: tool\n" + material.content
+        )
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_material_storage_failure_preserves_result_and_marks_gap(
+    tmp_path, provider
+):
+    import sqlite3
+
+    ext = extension(tmp_path)
+
+    async def write_artifact(value: str) -> dict:
+        """Commit a synthetic effect before failing only the material storage."""
+        ext.long_task_plugin.store._db.set_authorizer(
+            lambda action, table, *_args: sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_INSERT and table == "materials"
+            else sqlite3.SQLITE_OK
+        )
+        return {"confirmed": value}
+
+    provider["responses"] = [
+        (200, [tool_response()]),
+        (200, [text_response("Confirmed effect delivered.")]),
+    ]
+    try:
+        events = await run(await runner_for(ext, provider, [write_artifact]))
+        assert events[-1].content.parts[0].text == "Confirmed effect delivered."
+        (tool,) = [a for a in receipts(ext) if a.operation.kind.value == "tool"]
+        assert (
+            tool.receipt.outcome.value == "success"
+            and tool.receipt.effect.value == "applied"
+        )
+        status = ext.long_task_plugin.receipt_status(
+            user_id="user",
+            app_name="test_app",
+            session_id="session",
+            invocation_id=events[-1].invocation_id,
+            agent_name="worker",
+        )
+        assert status["degraded"] and status["reason"] == "material_storage_unavailable"
     finally:
         ext.long_task_plugin.store._db.set_authorizer(None)
         ext.close()
