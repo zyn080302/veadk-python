@@ -38,12 +38,29 @@ deadline. A host-issued new key starts a new independent task in the same sessio
 a model cannot extend a task by asking for another key.
 
 `LongTaskConfig()` is disabled. The defaults when enabled are 64 physical model
-calls, 128 physical tool calls, 262144 cumulative tokens, 4096 output tokens per
+calls, 128 physical tool calls, 4096 output tokens per
 call, a 3600-second root deadline, 60-second request deadline, 20-second stream
 idle timeout, two maximum model attempts, and a 32768-token context window.
 Invalid or contradictory settings are rejected. Input admission uses UTF-8 byte
 counts as a conservative token upper bound; provider usage, when present, settles
 actual cumulative token accounting. This is not a model-specific exact tokenizer.
+
+Cumulative tokens and costs are observations, not hard admission limits. The
+legacy `max_tokens` configuration remains readable but does not constrain the
+per-call output cap or stop later requests. Codex uses its native compaction;
+the extension does not add summary calls, summary prompts or compaction retries.
+
+`codex_recovery_directory` defaults to `.codex/long-task/codex-owners`. Keep this
+private local directory across supervised restarts. A process-held OS lock proves
+that a previous sender has exited; a pending pure model inference can then be
+marked failed with missing usage retained. Existing tool results remain available
+for the next model decision. Active senders, missing lock evidence, cancellation
+and unknown tool effects still prevent unsafe continuation. This proof is local
+to one host; PostgreSQL persistence alone does not provide cross-host ownership
+proof. Set the directory to `None` to keep conservative reconciliation-only
+behavior. Automatic process restart requires the separately registered Sidecar
+supervisor; the Plugin alone cannot restart a killed process. No existing tool
+schema or return format needs changing.
 
 For PostgreSQL set `postgres_dsn_env="MY_TASK_DATABASE_DSN"` and a dedicated
 `postgres_schema`. Only the variable name belongs in source/configuration. The
@@ -139,13 +156,15 @@ The normal `App`/`Runner` plugin registration above is sufficient; no Codex sour
 modification or private SDK import is required. The core wheel must include
 `long_task_adapters.codex_responses` and `long_task_core.codex_task_host`.
 
-Each physical send consumes the original task's model/token budget and enforces
+Each physical send consumes the original task's model-call allowance, records token usage and enforces
 `max_output_tokens` upstream. The request deadline is at most
 `request_timeout_seconds`, with a connect bound of `min(5, request_timeout_seconds)`
 and first-byte/idle bounds of `idle_timeout_seconds`. The invocation also inherits
 the smaller of its configured turn deadline and the remaining root deadline.
 Recreating the Extension does not reset these budgets or its task ID. Unknown
-usage/effects block further sends until trusted reconciliation. Receipt status
+effects block further sends until trusted reconciliation. Lost pure inference
+may continue only with the local sender-exit proof described above; missing usage
+remains unknown and its call reservation is retained. Receipt status
 includes the actual Codex model sends for the owning invocation and agent.
 An exhausted model-call budget is rejected before launching another Codex
 process; the atomic gateway check still protects each send against races.
@@ -193,6 +212,11 @@ then appends separate historical-data events. Task budget, deadline, cancellatio
 and pending side effects remain authoritative in the task store. This restores
 explicit permitted text, not a serialization of the full framework/tool runtime.
 Attachments, credentials and tool implementation state are not reconstructed.
+
+An existing native session can still be missing its final tool result after a
+crash. Restoration merges source-bound missing records into that session as well.
+Original material roles are retained; native event/call identities and stable
+restore-event IDs avoid duplicating already persisted history on repeated restore.
 
 Hosts that read a session before invoking Runner must also perform this lookup
 before returning a missing-session error. Pass the underlying native service to
@@ -281,7 +305,7 @@ business-success claim. `receipts(...)` returns the persisted attempts for audit
 | Core mechanism | VeADK integration |
 | --- | --- |
 | Trusted root task and identity | Automatic, explicit host task-key boundary |
-| Atomic cumulative budget and deadline | At each physical sender/tool boundary |
+| Atomic call allowance and deadline | At each physical sender/tool boundary; tokens/cost observed |
 | Persistent SQLite/PostgreSQL state | Automatic, separately configured task store |
 | Bounded context/material provenance | Automatic text material + core group selection |
 | Finite model retry and output/stream limits | Automatic; custom senders must honor caps |
@@ -318,10 +342,11 @@ feature only with the dedicated gate result and exact wheel/source hashes.
 
 The guarded-host crash tests distinguish a committed turn from an in-flight
 model dispatch. A completed turn can resume from its durable receipt. If the
-host dies before a model receipt is settled, the preserved reservation remains
-unknown and the next host must obtain trusted reconciliation before sending
-again; restarting the process alone is not task recovery. Do not count that
-fail-closed result as a successful substantive reply.
+host dies before a model receipt is settled, missing usage and its reservation
+are retained. The tests separately cover refusal without sender-exit evidence,
+safe continuation after proven local sender exit, and reuse of the persisted
+tool result to deliver an answer. A repeated tool decision must not repeat the
+business write. Restart alone or a protective refusal is not successful delivery.
 
 Use Sidecar 0.1.7 or newer with the launch override: its group cleanup waits for
 surviving launchers even after the host exits. Monitor-triggered cleanup is

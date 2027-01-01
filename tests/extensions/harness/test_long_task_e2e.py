@@ -274,6 +274,62 @@ async def test_restart_missing_native_session_keeps_context_and_budget(
 
 
 @pytest.mark.asyncio
+async def test_restore_partial_native_history_only_adds_missing_materials(
+    tmp_path, provider
+):
+    async def write_artifact(value: str) -> dict:
+        """Return a durable synthetic receipt without changing the tool schema."""
+        return {"confirmed": value}
+
+    provider["responses"] = [(200, [tool_response()]), (200, [text_response()])]
+    ext = extension(tmp_path)
+    identity = dict(app_name="test_app", user_id="user", session_id="session")
+    try:
+        runner = await runner_for(ext, provider, [write_artifact])
+        await run(runner)
+        healthy = await runner.session_service.get_session(**identity)
+        original_ids = [event.id for event in healthy.events]
+        await ext.restore_session(runner.session_service, **identity)
+        healthy = await runner.session_service.get_session(**identity)
+        assert [event.id for event in healthy.events] == original_ids
+
+        # The native session survived, but only its user event reached storage.
+        partial = InMemorySessionService()
+        session = await partial.create_session(**identity)
+        user_event = next(event for event in healthy.events if event.author == "user")
+        await partial.append_event(session=session, event=user_event)
+        recovered = await ext.restore_session(partial, **identity)
+        restored = await partial.get_session(**identity)
+        texts = [
+            part.text
+            for event in restored.events
+            for part in event.content.parts
+            if part.text
+        ]
+        assert sum('"confirmed": "verified"' in text for text in texts) == 1
+        assert texts.count(user_event.content.parts[0].text) == 1
+        assert len(restored.events) == len(recovered.context.items)
+        restored_ids = [event.id for event in restored.events]
+        await ext.restore_session(partial, **identity)
+        assert [
+            event.id for event in (await partial.get_session(**identity)).events
+        ] == restored_ids
+
+        # A new invocation keeps original roles instead of relabelling them summaries.
+        provider["responses"] = [(200, [text_response("Next step completed.")])]
+        await run(await runner_for(ext, provider, sessions=partial), "Continue.")
+        newer = await ext.restore_session(InMemorySessionService(), **identity)
+        tool_items = [
+            item
+            for item in newer.context.items
+            if '"confirmed": "verified"' in item.text
+        ]
+        assert len(tool_items) == 1 and "Historical role: tool" in tool_items[0].text
+    finally:
+        ext.close()
+
+
+@pytest.mark.asyncio
 async def test_unknown_tool_effect_not_replayed(tmp_path, provider):
     writes = []
 
@@ -507,6 +563,13 @@ def test_defaults_and_invalid_configuration():
         LongTaskConfig(enabled=True)
     with pytest.raises(ValueError):
         LongTaskConfig(max_model_calls=0)
+
+
+def test_legacy_token_setting_does_not_restrict_output_cap():
+    config = LongTaskConfig(max_tokens=1, max_output_tokens=128)
+    assert config.max_output_tokens == 128
+    with pytest.raises(ValueError):
+        LongTaskConfig(max_output_tokens=0)
 
 
 @pytest.mark.asyncio

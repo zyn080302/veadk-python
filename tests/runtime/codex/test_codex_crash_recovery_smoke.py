@@ -128,6 +128,8 @@ class _Backend:
         self.bodies: list[str] = []
         self.host_headers: list[dict[str, str | None]] = []
         self.tool_calls = 0
+        # Optional local-provider decision over actually received saved material.
+        self.restored_outputs = lambda body: set()
         self.waiting = threading.Event()
         backend = self
 
@@ -157,6 +159,7 @@ class _Backend:
                     if isinstance(item, dict)
                     and item.get("type") == "function_call_output"
                 }
+                outputs.update(backend.restored_outputs(body))
                 call: tuple[str, str, dict[str, Any]] | None = None
                 if (
                     backend.mode in {"book_then_wait", "book_then_answer"}

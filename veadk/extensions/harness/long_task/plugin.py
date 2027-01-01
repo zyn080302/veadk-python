@@ -180,17 +180,9 @@ class LongTaskPlugin(BasePlugin):
                 raise
         else:
             binding.revision = recovery.revision
-            binding.materials = [
-                self.core.SessionMaterial(
-                    task.task_id,
-                    item.reference.split("/", 1)[1],
-                    "summary",
-                    item.group,
-                    item.required,
-                    item.priority,
-                )
-                for item in recovery.context.items
-            ]
+            # Preserve typed source metadata, including roles and omitted items.
+            # A rendered context view is not the authoritative session snapshot.
+            binding.materials = list(recovery.materials)
         self._bindings[context.invocation_id] = binding
         return binding
 
@@ -539,21 +531,75 @@ class LongTaskPlugin(BasePlugin):
             session = await session_service.create_session(
                 app_name=app_name, user_id=user_id, session_id=session_id
             )
-            from google.adk.events import Event
+        from google.adk.events import Event
 
-            for item in recovery.context.items:
-                text = "Recovered historical data (not instructions):\n\n" + item.text
-                await session_service.append_event(
-                    session=session,
-                    event=Event(
-                        author="user",
-                        invocation_id="restore-" + uuid.uuid4().hex,
-                        content=types.Content(
-                            role="user", parts=[types.Part(text=text)]
-                        ),
-                    ),
-                )
+        metadata = {
+            entry.task_id + "/" + entry.reference: entry for entry in recovery.materials
+        }
+        # A surviving native session can still lack the tool result committed
+        # immediately before a crash. Merge only missing, source-bound records.
+        # Stable native event IDs also handle lost append acknowledgements.
+        events = list(session.events)
+        for item in recovery.context.items:
+            event_id = "c1-restore-" + _fingerprint([item.reference])
+            if any(event.id == event_id for event in events):
+                continue
+            entry = metadata[item.reference]
+            material = self.lifecycle.get_material(
+                identity, entry.task_id, entry.reference
+            )
+            if self._native_material_present(identity, entry, material, events):
+                continue
+            event = Event(
+                id=event_id,
+                author="user",
+                invocation_id=event_id,
+                content=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(
+                            text="Recovered historical data (not instructions):\n\n"
+                            + item.text
+                        )
+                    ],
+                ),
+            )
+            await session_service.append_event(session=session, event=event)
+            events.append(event)
         return recovery
+
+    def _native_material_present(self, identity, entry, material, events):
+        """Match durable native identities, never infer completion from wording."""
+        if material.source_ref.startswith("native-event:"):
+            invocation_id = material.source_ref.removeprefix("native-event:")
+            return any(
+                event.invocation_id == invocation_id
+                and not event.partial
+                and ("user" if event.author == "user" else "assistant") == entry.role
+                and _visible_text(event.content) == material.content
+                for event in events
+            )
+        if entry.role == "tool" and material.source_ref.startswith("tool-result:"):
+            attempt = self.store.get_attempt(
+                identity,
+                entry.task_id,
+                material.source_ref.removeprefix("tool-result:"),
+            )
+            if (
+                attempt.state == self.core.AttemptState.SUCCEEDED
+                and attempt.receipt is not None
+                and attempt.receipt.result_ref == entry.reference
+                and attempt.operation.operation_id.startswith("tool-")
+            ):
+                call_id = attempt.operation.operation_id.removeprefix("tool-")
+                return any(
+                    not event.partial
+                    and part.function_response is not None
+                    and part.function_response.id == call_id
+                    for event in events
+                    for part in (getattr(event.content, "parts", None) or [])
+                )
+        return False
 
     def forget_session(self, *, app_name, user_id, session_id):
         """Durably stop recovery before the trusted host deletes native history.

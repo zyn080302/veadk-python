@@ -53,6 +53,17 @@ class LongTaskCodexRoute:
             ) from None
         self.plugin = plugin
         self.binding = plugin._ensure_binding(context)
+        self.sender_id = sender_id(context.invocation_id, agent_name)
+        host = CodexTaskHost(
+            plugin.store,
+            self.binding.identity,
+            self.binding.task.task_id,
+            self.sender_id,
+        )
+        if plugin.config.codex_recovery_directory is not None:
+            from long_task_adapters.codex_abandoned import recover_abandoned_models
+
+            recover_abandoned_models(host, plugin.config.codex_recovery_directory)
         task = plugin.check_pending(self.binding)
         if time.time() >= min(
             task.spec.deadline_at, task.spec.authorization_expires_at
@@ -66,7 +77,6 @@ class LongTaskCodexRoute:
             # a gateway, workspace or Codex process. This is only an early
             # check; atomic admission still runs on every physical send.
             raise plugin.core.ContractError(plugin.core.ErrorCode.BUDGET)
-        self.sender_id = sender_id(context.invocation_id, agent_name)
         config = plugin.config
         provider = route.provider_config
         headers = {"Authorization": "Bearer " + route.env[provider["env_key"]]}
@@ -77,12 +87,6 @@ class LongTaskCodexRoute:
                 for name, key in provider.get("env_http_headers", {}).items()
             }
         )
-        host = CodexTaskHost(
-            plugin.store,
-            self.binding.identity,
-            self.binding.task.task_id,
-            self.sender_id,
-        )
         # Preserve the legacy conservative reservation policy across upgrades.
         # Each physical request settles its provider usage; unknown stays unknown.
         self.gateway = CodexResponsesGateway(
@@ -91,6 +95,7 @@ class LongTaskCodexRoute:
             target="host-bound",
             upstream_headers=headers,
             admission_guard=self._admit,
+            recovery_directory=config.codex_recovery_directory,
             limits=GatewayLimits(
                 max_output_tokens=config.max_output_tokens,
                 connect_seconds=min(5, config.request_timeout_seconds),

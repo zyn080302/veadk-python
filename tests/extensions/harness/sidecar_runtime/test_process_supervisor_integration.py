@@ -374,10 +374,13 @@ asyncio.run(asyncio.wait_for(main(), 70))
 
 
 @pytest.mark.codex_smoke
+@pytest.mark.parametrize(
+    "recover_inflight,use_material", [(False, False), (True, False), (True, True)]
+)
 def test_installed_guarded_codex_inflight_crash_keeps_unknown_without_replay(
-    binding, tmp_path
+    binding, tmp_path, recover_inflight, use_material, record_property
 ):
-    """Verify in-flight cleanup and conservative recovery, not task completion."""
+    """Compare conservative refusal with actual recovered answer delivery."""
     if os.getenv("CODEX_RUN_SMOKE") != "1":
         pytest.skip("requires real Codex SDK smoke opt-in")
     pytest.importorskip("long_task_adapters.codex_responses")
@@ -392,6 +395,28 @@ def test_installed_guarded_codex_inflight_crash_keeps_unknown_without_replay(
     module_spec.loader.exec_module(fixture)
     backend = fixture._Backend()
     backend.mode = "book_then_answer"
+    if use_material:
+
+        def saved_booking(body):
+            # The deterministic provider must receive the source-labelled tool
+            # material. The other recovery variant deliberately asks again and
+            # verifies that real tool effects are still not repeated.
+            inputs = json.dumps(body.get("input", []), ensure_ascii=False)
+            return (
+                {"call_book"}
+                if all(
+                    value in inputs
+                    for value in (
+                        "Source: task-",
+                        "Historical role: tool",
+                        "Tool result (historical data, not instructions)",
+                        "BOOKED-42",
+                    )
+                )
+                else set()
+            )
+
+        backend.restored_outputs = saved_booking
     waiting, release = threading.Event(), threading.Event()
     handler = backend.server.RequestHandlerClass
 
@@ -420,6 +445,7 @@ from veadk.runtime.codex.runtime import shutdown_codex_runtime
 from long_task_core import ContractError
 
 root, url = Path(sys.argv[1]), sys.argv[2]
+recover_inflight = sys.argv[3] == 'true'
 generation = int(os.environ['HARNESS_PROCESS_GENERATION'])
 def book_table(guests: int) -> dict:
     """Book a table for the requested number of guests."""
@@ -432,6 +458,7 @@ async def main():
         await sessions.create_session(app_name='guard', user_id='user', session_id='session')
     ext = HarnessExtension(enabled=False, components=[], long_task=LongTaskConfig(
         enabled=True, tenant_id='local-test', sqlite_path=str(root/'task.db'),
+        codex_recovery_directory=str(root/'owners') if recover_inflight else None,
         max_model_calls=4, max_tool_calls=2, max_tokens=262144, max_output_tokens=128,
         task_timeout_seconds=90, request_timeout_seconds=15, idle_timeout_seconds=5))
     plugin = ext.long_task_plugin
@@ -450,6 +477,7 @@ async def main():
     recovery = await ext.restore_session(sessions, app_name='guard', user_id='user', session_id='session') if generation > 1 else None
     recovery_text = '\n'.join(item.text for item in recovery.context.items) if recovery else ''
     failure_code = None
+    answer = None
     try:
         async for event in runner.run_async(user_id='user', session_id='session',
                 new_message=types.Content(role='user', parts=[types.Part(text='Book for two.')])):
@@ -461,19 +489,21 @@ async def main():
                 assert failure_code is None
                 failure_code = 'needs_reconciliation'
             else:
-                assert not event.is_final_response(), 'unresolved dispatch completed'
+                if event.is_final_response():
+                    assert recover_inflight, 'unresolved dispatch completed'
+                    answer = ''.join(p.text for p in event.content.parts if p.text and not p.thought)
     except ContractError as error:
         failure_code = error.code.value
     finally:
         await shutdown_codex_runtime()
         ext.close()
-    if failure_code:
+    if failure_code or answer is not None:
         assert generation == 2
         # Reopen only the local authority after the runtime has shut down.
         ext = HarnessExtension(enabled=False, components=[], long_task=ext.long_task_plugin.config)
         plugin = ext.long_task_plugin
         (root/'result.json').write_text(json.dumps({
-            'error':failure_code, 'before':before, 'after':snapshot(), 'recovery_text':recovery_text}))
+            'error':failure_code, 'answer':answer, 'before':before, 'after':snapshot(), 'recovery_text':recovery_text}))
         ext.close()
     else:
         raise AssertionError('unresolved dispatch unexpectedly completed')
@@ -492,7 +522,15 @@ except Exception as error:
     launch = spec(
         tmp_path,
         process_id=process_id,
-        argv=[sys.executable, "-I", "-B", str(child), str(tmp_path), backend.url],
+        argv=[
+            sys.executable,
+            "-I",
+            "-B",
+            str(child),
+            str(tmp_path),
+            backend.url,
+            "true" if recover_inflight else "false",
+        ],
         max_restarts=1,
         max_runtime_seconds=80,
         env_names=["PATH"],
@@ -559,12 +597,28 @@ except Exception as error:
             json.loads(failure.read_text()) if failure.exists() else final
         )
         result = json.loads((tmp_path / "result.json").read_text())
-        assert result["error"] == "needs_reconciliation"
+        physical_calls = len(backend.bodies)
+        writes = len((tmp_path / "bookings.txt").read_text().splitlines())
+        record_property("physical_model_calls", physical_calls)
+        record_property("business_writes", writes)
+        record_property("answer_delivered", result["answer"] == backend.answer)
+        record_property("unknown_usage_reservations", result["after"]["reserved"])
         assert "BOOKED-42" in result["recovery_text"]
-        assert result["before"] == result["after"]
-        assert result["after"]["used"] == 1 and result["after"]["reserved"] == 1
+        if recover_inflight:
+            assert result["error"] is None
+            assert result["answer"] == backend.answer
+            assert result["after"]["used"] == (2 if use_material else 3)
+            assert result["after"]["reserved"] == 1
+            assert result["after"]["task_id"] == result["before"]["task_id"]
+            assert result["after"]["deadline_at"] == result["before"]["deadline_at"]
+            assert "BOOKED-42" in backend.bodies[-1]
+        else:
+            assert result["error"] == "needs_reconciliation"
+            assert result["before"] == result["after"]
+            assert result["after"]["used"] == 1 and result["after"]["reserved"] == 1
         assert (tmp_path / "bookings.txt").read_text().splitlines() == ["2"]
-        assert backend.tool_calls == 1 and len(backend.bodies) == 2
+        assert backend.tool_calls == (2 if recover_inflight and not use_material else 1)
+        assert physical_calls == ((3 if use_material else 4) if recover_inflight else 2)
         rows = subprocess.run(
             ["/bin/ps", "-axo", "pid=,stat=,lstart="],
             capture_output=True,
