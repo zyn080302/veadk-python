@@ -392,6 +392,7 @@ class CodexRuntime(BaseRuntime):
                 )
 
         lock_stack = contextlib.AsyncExitStack()
+        long_task_route = None
         admission_timeout = (
             max(0.0, turn_deadline - loop.time()) if turn_deadline is not None else None
         )
@@ -438,6 +439,23 @@ class CodexRuntime(BaseRuntime):
                     api_base, api_key, extra_headers=_model_extra_headers(agent)
                 )
             )
+            manager = getattr(ctx, "plugin_manager", None)
+            long_task = manager.get_plugin("long_task") if manager is not None else None
+            if long_task is not None:
+                long_task_route = long_task.codex_route(ctx, agent.name, route)
+                if long_task_route is not None:
+                    lock_stack.push_async_callback(long_task_route.close)
+                    route = long_task_route.start()
+                    root_remaining = max(
+                        0.0, long_task_route.binding.task.spec.deadline_at - time.time()
+                    )
+                    root_deadline = loop.time() + root_remaining
+                    turn_deadline = (
+                        min(turn_deadline, root_deadline)
+                        if turn_deadline
+                        else root_deadline
+                    )
+                    _check_setup_deadline()
             workspace, workspace_created = _prepare_workspace_state(
                 runtime_config, ctx, in_use=True
             )
@@ -851,6 +869,7 @@ class CodexRuntime(BaseRuntime):
             warm: WarmCodex | None = None
             if (
                 pool_key is not None
+                and long_task_route is None
                 and pool_size() > 0
                 and (not uses_bridge or guarded_bridge)
             ):
@@ -884,7 +903,9 @@ class CodexRuntime(BaseRuntime):
             lease = CodexProcessLease(
                 lambda: AsyncCodex(config=sdk_config),
                 warm,
-                reusable=pool_key is not None and (not uses_bridge or guarded_bridge),
+                reusable=long_task_route is None
+                and pool_key is not None
+                and (not uses_bridge or guarded_bridge),
             )
             if warm is not None:
                 # The warm process keeps its own CODEX_HOME, which the
@@ -999,6 +1020,8 @@ class CodexRuntime(BaseRuntime):
                     runtime_config.approval_mode,
                 )
             sdk_config = CodexConfig(cwd=workspace, env=subprocess_env)
+            if long_task_route is not None:
+                sdk_config = long_task_route.sdk_config(sdk_config)
         except BaseException as e:
             logger.error(
                 "codex_runtime_setup_failed invocation_id=%s stage=input error_type=%s",

@@ -30,10 +30,22 @@ app = App(name="my_app", root_agent=agent, plugins=extension.plugins())
 metadata。相同 task key 跨轮次和进程保留原预算、截止和取消状态；用户另起任务
 时由宿主显式生成新 key，不能让模型自动续期。
 
-开启后的默认上限：64 次物理模型调用、128 次工具调用、262144 累计 tokens、
+开启后的默认上限：64 次物理模型调用、128 次工具调用、
 单次输出 4096 tokens、根任务 3600 秒、单次请求 60 秒、流空闲 20 秒、最多两次
 模型尝试、上下文窗口 32768 tokens。输入准入使用 UTF-8 字节数作为保守的 token
 上界，不冒充精确 tokenizer；Provider 返回合法 usage 后据此结算累计用量。
+
+累计 tokens 和费用只做观测，不作为硬准入限制。旧 `max_tokens` 配置继续可读，
+但不限制单次输出上限或阻断后续请求。Codex 使用原生压缩；扩展不增加摘要调用、
+摘要提示词或压缩重试。
+
+`codex_recovery_directory` 默认 `.codex/long-task/codex-owners`，应在受监督重启间
+保留这个私有本机目录。由进程持有的系统文件锁证明旧发送器已退出后，可把在途
+纯模型推理登记为失败，保留未知用量，并将已有工具结果提供给模型决定后续动作。
+旧发送器仍存活、锁证据缺失、取消或工具副作用未知时，仍阻止不安全的继续执行。
+这份证明只适用于同一宿主机；仅有 PG 持久化不能证明跨机发送器已退出。
+将目录设为 `None` 可保持仅允许可信对账的保守行为。自动拉起进程需要单独注册
+Sidecar 监督器，Plugin 本身不能重启被强杀的进程；无需修改现有工具 schema 或返回格式。
 
 SQLite 使用独立持久文件。PostgreSQL 配置 `postgres_dsn_env` 环境变量名称和
 专用 `postgres_schema`，连接值只留在宿主进程；连接/IO/事务/锁等待默认分别为
@@ -95,6 +107,40 @@ hook 不得再清空这些 timeout。适配已在锁定 ADK/LiteLLM 版本验证
 放不下时拒绝准入。原生历史不删除。独立 LLM compactor 若没有可信根任务绑定
 会被拒绝；本机制不新增摘要模型调用。
 
+## Codex runtime
+
+在 Codex SDK 0.180.0 下，选中的 `Agent(runtime="codex")` 使用独立安装核心的
+`CodexResponsesGateway`，在实际 Responses HTTP 出站处执行保护。配置
+`CodexRuntimeConfig(model_transport="direct")` 和 Responses 模型端点，沿用上面的
+App/Runner 插件注册即可，不需要修改 Codex 源码或导入闭源 SDK。独立核心 wheel
+须包含 `long_task_adapters.codex_responses` 和 `long_task_core.codex_task_host`。
+
+每次物理发送消费原任务模型调用额度、记录 token 用量，并在上游请求中执行
+`max_output_tokens`。单请求不超过 `request_timeout_seconds`，连接上限为
+`min(5, request_timeout_seconds)`，首包/空闲上限为 `idle_timeout_seconds`。
+本轮执行截止取原 turn 截止与根任务剩余截止的较小值。重建 Extension 不重置任务
+ID、预算和截止；未知副作用在可信对账前阻止后续发送。在途纯推理只有取得上述
+本机发送器退出证明后才可继续；缺失用量仍保持未知，其调用预留不释放。节点/轮次的
+`receipt_status` 包含实际 Codex 模型调用。
+模型调用预算已耗尽时，在新建 Codex 进程前拒绝；实际发送仍须经过 gateway
+原子校验以防并发竞争。包装后的 ADK 工具保留原声明供 Codex MCP 发现，实际业务
+调用经过同一持久化工具预算和回执记录。
+
+该路径关闭 Codex 请求/流重试，不使用 ADK 模型的 `max_model_attempts` 和 fallback
+候选。上下文与压缩仍由原生 Codex 管理，本适配器不新增摘要模型调用或压缩频率。
+每轮结束关闭专属 gateway，因此不将对应 Codex 进程放入 warm pool；持久原生
+thread 仍可恢复。Provider 凭据仅留在宿主，本轮本地令牌从模型启动的 shell 环境
+中排除。清理未确认时保留账本以便迟到结算，并报告失败。
+POSIX 宿主通过 SDK 公开的启动配置使用随包进程组启动器，保留原生 stdio 和参数，
+在正常退出、终止和宿主丢失时回收后台 Git 子进程。TERM/KILL 清理上限为 1.2 秒，
+位于 SDK 原有 2 秒关闭窗口内。该启动器不负责重新拉起宿主；宿主重启仍由 Sidecar
+注册契约负责。
+
+此适配器尚不覆盖 chat-completions shim。该传输与长任务保护同时启用时，在模型
+发送前明确报配置错误，不会静默绕过。自定义 Provider Header 须符合独立 gateway
+支持的 Header 契约。进程自动拉起仍需注册 Sidecar 宿主，业务写入对账仍需应用的
+可信查询能力。
+
 ## 实例升级和旧 session ID
 
 Runner 在调用插件前就可能因原生 session 不存在返回错误，因此宿主必须先调用：
@@ -112,6 +158,10 @@ recovery = await extension.restore_session(
 有材料且原生会话缺失时，按相同 app/user/session 创建
 会话，逐条恢复显式许可的历史数据。预算、截止、取消、未决副作用仍以根任务
 账本为准。这不是序列化整个框架；附件、工具运行对象、凭据不能据此重建。
+
+原生会话仍存在时，也可能因强杀缺失最后一条工具结果。恢复同样会按可信来源
+补入缺少的记录，保留材料原始角色；利用原生事件/调用身份及稳定的恢复事件 ID，
+避免重复恢复时再次追加已有历史。
 
 若宿主在 Runner 前先 GET 会话，也须在返回缺失错误前执行该恢复。传入底层
 原生 SessionService，避免递归调用恢复装饰器。恢复不是鉴权；宿主必须先验证
@@ -140,9 +190,13 @@ await session_service.delete_session(
 task_key；更换该可信值表示独立新任务，不能作为客户端绕过删除的入口。
 
 `material_filter(text, role)` 返回 None 可拒绝保存，或返回脱敏文字。插件不保存
-thought 和工具正文；默认还保守拒绝常见凭据赋值和私钥标记。这不是通用密钥清洗
-保证，材料授权仍由宿主负责。最终正文已经确认后，辅助材料落盘遇 STORAGE
-错误不会阻断原生正文交付，但状态变为 `material_storage_unavailable`。模型已确认
+thought。同步工具完成后，在下次模型请求前保存不超过 65,536 UTF-8 字节的 JSON
+结果及来源引用；同一宿主过滤器以 `tool` 角色执行。拒绝保存、不支持的类型或超限
+结果保留明确省略标记。此上限只限制恢复材料存储，不改变原生模型输入；必需工具
+调用与结果组超出上下文容量时仍拒绝发送，不静默截断结果。默认还保守拒绝常见
+凭据赋值和私钥标记。这不是通用密钥清洗保证，材料授权仍由宿主负责。辅助材料
+落盘遇 STORAGE 错误不会阻断已确认工具结果或最终正文的原生交付，但状态变为
+`material_storage_unavailable`；工具成功回执本身不能证明恢复材料已保存。模型已确认
 final 且 sender 已关闭后，若回执结算发生存储错误，只允许纯文本正文继续交付；
 未结算尝试保留 `DISPATCHING`，状态为 `degraded` / `needs_reconciliation`，
 可信对账完成前禁止后续发送。工具调用及其他可执行内容不能在未结算时放行。身份、
@@ -182,7 +236,7 @@ extension.long_task_plugin.reconcile_tool_result(
 | 核心机制 | 当前 VeADK 接线 |
 | --- | --- |
 | 可信根任务/身份 | 自动，任务边界由宿主给定 |
-| 原子累计预算/截止 | 自动约束实际发送与工具执行 |
+| 原子调用额度/截止 | 自动约束实际发送与工具执行；tokens/费用仅观测 |
 | SQLite/PG 持久状态 | 自动，单独配置 |
 | 材料来源/上下文选择 | 显式许可文字与核心完整组选择 |
 | 有限模型重试/cap/流限制 | 自动；自定义 sender 仍须遵守契约 |
@@ -206,8 +260,21 @@ extension.long_task_plugin.reconcile_tool_result(
 python scripts/check_long_task_extension.py --core-wheel <wheel> --sha256 <digest>
 ```
 
-宿主进程须设置隔离测试库 `C1_E2E_POSTGRES_DSN`。门禁核验 wheel 摘要、安装态
-逐文件一致性和实际导入路径，要求真实 PG，运行 Runner/本机 HTTP/实际工具
-端到端，任何跳过都判失败。可用 `--report <junit.xml>` 保留证据。门禁不会拉取
+宿主进程须设置隔离测试库 `C1_E2E_POSTGRES_DSN`，并通过
+`VEADK_TEST_SIDECAR_COMMAND` 指定独立安装的 Sidecar runtime。门禁核验 wheel
+摘要、安装态逐文件一致性和实际导入路径，要求真实 PG，运行 Runner/本机 HTTP/
+实际工具、Codex 0.180.0 预算与历史，以及注册宿主 SIGKILL 后预算继承、业务不重复
+的恢复端到端，任何跳过都判失败。模型响应是固定本地夹具，这些检查不衡量云模型
+成功率。可用 `--report <junit.xml>` 保留证据。门禁不会拉取
 私有制品。普通公开 CI 缺少可选核心时明确不验证这组集成，不代表增强通过；发布
 该功能必须绑定专项门禁证据以及准确核心/VeADK 版本。
+
+
+注册宿主强杀用例区分“本轮已提交”和“模型发送仍在途”。已有持久回执的轮次可恢复；
+若宿主在模型回执结算前退出，缺失用量及其预留保持未知。用例分别验证缺少退出证明
+时拒绝继续、本机发送器已退出后的安全继续，以及复用持久工具结果交付正文。
+模型重复决定调用工具也不得重复业务写入。进程重新拉起或保护性拒绝不算实质回答成功。
+
+配合启动器时使用 Sidecar 0.1.7 或后续兼容版本：宿主退出后仍等待组内启动器完成清理。
+监控触发的清理最多 2 秒（原为 1 秒），TERM 最多 1.3 秒并为 KILL 预留 0.5 秒；
+注销和整体关闭仍分别最多 2/5 秒。清理宽限不重置任务截止或模型预算。

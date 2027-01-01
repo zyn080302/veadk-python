@@ -498,8 +498,10 @@ def test_apig_runtime_port_uses_stable_proxy_free_mcp_loopback(
     assert "MCP_API_KEY" not in environ
 
 
+@pytest.mark.parametrize("fail_open", [True, False])
 def test_runtime_exit_switches_stable_model_url_to_direct_upstream(
     fake_runtime: Path,
+    fail_open: bool,
 ) -> None:
     requests: list[str] = []
 
@@ -523,6 +525,7 @@ def test_runtime_exit_switches_stable_model_url_to_direct_upstream(
     environ = {"MODEL_AGENT_API_BASE": direct_url}
     config = HarnessSidecarConfig(
         profile="default",
+        fail_open=fail_open,
         runtime_command=[sys.executable, str(fake_runtime)],
         model_proxy={"enabled": True, "upstream_base_url": direct_url},
         mcp_gateway={"enabled": False},
@@ -543,11 +546,21 @@ def test_runtime_exit_switches_stable_model_url_to_direct_upstream(
         assert stable_url.startswith("http://127.0.0.1:")
         assert stable_url != direct_url
         assert environ["MODEL_AGENT_API_BASE"] == stable_url
-        assert "HARNESS_SIDECAR_ENABLED" not in environ
-        with urllib.request.urlopen(
-            f"{stable_url}/chat/completions", timeout=5
-        ) as response:
-            assert response.read() == b"direct-ok"
+        if fail_open:
+            assert "HARNESS_SIDECAR_ENABLED" not in environ
+        else:
+            assert environ["HARNESS_SIDECAR_ENABLED"] == "true"
+        if fail_open:
+            with urllib.request.urlopen(
+                f"{stable_url}/chat/completions", timeout=5
+            ) as response:
+                assert response.read() == b"direct-ok"
+        else:
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(f"{stable_url}/chat/completions", timeout=5)
+            assert raised.value.code == 503
+            assert json.loads(raised.value.read())["error"] == "sidecar_unavailable"
+            raised.value.close()
         assert binding.spec.diagnostics[-1]["status"] == "degraded"
     finally:
         binding.stop()
@@ -556,11 +569,13 @@ def test_runtime_exit_switches_stable_model_url_to_direct_upstream(
         direct_thread.join(timeout=5)
 
     assert environ["MODEL_AGENT_API_BASE"] == direct_url
-    assert requests == ["/api/v3/chat/completions"]
+    assert requests == (["/api/v3/chat/completions"] if fail_open else [])
 
 
+@pytest.mark.parametrize("fail_open", [True, False])
 def test_runtime_exit_switches_stable_mcp_url_to_env_upstream(
     fake_runtime: Path,
+    fail_open: bool,
 ) -> None:
     requests: list[str] = []
 
@@ -584,6 +599,7 @@ def test_runtime_exit_switches_stable_mcp_url_to_env_upstream(
     environ = {"MCP_URLS": direct_url}
     config = HarnessSidecarConfig(
         profile="default",
+        fail_open=fail_open,
         runtime_command=[sys.executable, str(fake_runtime)],
         model_proxy={"enabled": False},
         mcp_gateway={"enabled": True, "upstreams_env": "MCP_URLS"},
@@ -610,8 +626,15 @@ def test_runtime_exit_switches_stable_mcp_url_to_env_upstream(
         request = urllib.request.Request(
             f"{stable_url}/tools/call", data=b"{}", method="POST"
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            assert response.read() == b"direct-mcp-ok"
+        if fail_open:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                assert response.read() == b"direct-mcp-ok"
+        else:
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=5)
+            assert raised.value.code == 503
+            assert json.loads(raised.value.read())["error"] == "sidecar_unavailable"
+            raised.value.close()
     finally:
         binding.stop()
         direct.shutdown()
@@ -619,7 +642,7 @@ def test_runtime_exit_switches_stable_mcp_url_to_env_upstream(
         direct_thread.join(timeout=5)
 
     assert environ["MCP_URLS"] == direct_url
-    assert requests == ["/metrics/tools/call"]
+    assert requests == (["/metrics/tools/call"] if fail_open else [])
 
 
 def test_run_wraps_child_with_sidecar_environment(

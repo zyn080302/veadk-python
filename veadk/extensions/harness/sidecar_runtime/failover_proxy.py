@@ -38,11 +38,15 @@ _HOP_BY_HOP_HEADERS = {
 class StableHttpRelay:
     """Expose one stable URL and atomically switch its upstream target."""
 
-    def __init__(self, active_url: str, fallback_url: str) -> None:
+    def __init__(
+        self, active_url: str, fallback_url: str, *, allow_fallback: bool = True
+    ) -> None:
         self._active = _validated_base_url(active_url)
         self._fallback = _validated_base_url(fallback_url)
         self._source_path = urllib.parse.urlsplit(self._active).path.rstrip("/")
         self._target = self._active
+        self._allow_fallback = allow_fallback
+        self._unavailable = False
         self._target_lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
@@ -60,7 +64,10 @@ class StableHttpRelay:
 
     def activate_fallback(self) -> None:
         with self._target_lock:
-            self._target = self._fallback
+            if self._allow_fallback:
+                self._target = self._fallback
+            else:
+                self._unavailable = True
 
     def close(self) -> None:
         self._server.shutdown()
@@ -116,6 +123,19 @@ class StableHttpRelay:
                 self._forward()
 
             def _forward(self) -> None:
+                with relay._target_lock:
+                    unavailable = relay._unavailable
+                if unavailable:
+                    payload = b'{"status":"error","error":"sidecar_unavailable"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                    self.close_connection = True
+                    return
                 content_length = int(self.headers.get("Content-Length", "0") or 0)
                 body = self.rfile.read(content_length) if content_length else None
                 headers = {

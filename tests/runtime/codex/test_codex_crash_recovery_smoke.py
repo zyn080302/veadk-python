@@ -124,8 +124,12 @@ class _Backend:
 
     def __init__(self) -> None:
         self.mode = "answer"
+        self.answer = "ok"
         self.bodies: list[str] = []
+        self.host_headers: list[dict[str, str | None]] = []
         self.tool_calls = 0
+        # Optional local-provider decision over actually received saved material.
+        self.restored_outputs = lambda body: set()
         self.waiting = threading.Event()
         backend = self
 
@@ -139,6 +143,12 @@ class _Backend:
                 self._send("application/json", b'{"data":[],"models":[]}')
 
             def do_POST(self) -> None:
+                backend.host_headers.append(
+                    {
+                        name: self.headers.get(name)
+                        for name in ("x-is-encrypted", "veadk-source", "veadk-version")
+                    }
+                )
                 raw = self.rfile.read(int(self.headers.get("content-length", 0)))
                 text = raw.decode("utf-8", "replace")
                 backend.bodies.append(text)
@@ -149,8 +159,12 @@ class _Backend:
                     if isinstance(item, dict)
                     and item.get("type") == "function_call_output"
                 }
+                outputs.update(backend.restored_outputs(body))
                 call: tuple[str, str, dict[str, Any]] | None = None
-                if backend.mode == "book_then_wait" and "call_book" not in outputs:
+                if (
+                    backend.mode in {"book_then_wait", "book_then_answer"}
+                    and "call_book" not in outputs
+                ):
                     backend.tool_calls += 1
                     call = ("call_book", "book_table", {"guests": 2})
                 elif backend.mode == "book_then_wait" and "call_wait" not in outputs:
@@ -176,7 +190,11 @@ class _Backend:
                         "role": "assistant",
                         "status": "completed",
                         "content": [
-                            {"type": "output_text", "text": "ok", "annotations": []}
+                            {
+                                "type": "output_text",
+                                "text": backend.answer,
+                                "annotations": [],
+                            }
                         ],
                     }
                 usage = {
@@ -195,7 +213,12 @@ class _Backend:
                     },
                     {
                         "type": "response.completed",
-                        "response": {"id": "resp", "usage": usage},
+                        "response": {
+                            "id": "resp",
+                            "status": "completed",
+                            "output": [item],
+                            "usage": usage,
+                        },
                     },
                 )
                 self._send(

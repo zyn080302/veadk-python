@@ -35,6 +35,11 @@ class LongTaskTool(BaseTool):
         )
         self.delegate, self.plugin = delegate, plugin
 
+    def _get_declaration(self):
+        # The Codex MCP bridge discovers tools before process_llm_request.
+        # Preserve the delegate schema while keeping execution on this guard.
+        return self.delegate._get_declaration()
+
     async def process_llm_request(self, *, tool_context, llm_request):
         await self.delegate.process_llm_request(
             tool_context=tool_context, llm_request=llm_request
@@ -113,6 +118,22 @@ class LongTaskTool(BaseTool):
                 effect=c.Effect.UNKNOWN,
             )
         else:
+            result_ref = "tool-result:" + permit.attempt_id
+            try:
+                result_ref = plugin.save_tool_result(binding, result, permit.attempt_id)
+            except c.ContractError as error:
+                if error.code != c.ErrorCode.STORAGE:
+                    raise
+                # The business effect is known. Preserve that receipt and let
+                # the native result reach the caller; report the recovery gap.
+                plugin._material_failures.add(
+                    (
+                        binding.identity,
+                        binding.app,
+                        binding.session,
+                        binding.invocation_id,
+                    )
+                )
             plugin.report(
                 binding,
                 operation,
@@ -120,7 +141,7 @@ class LongTaskTool(BaseTool):
                 outcome=c.Outcome.SUCCESS,
                 effect=c.Effect.APPLIED,
                 usage=c.Budget(tool_calls=1),
-                result_ref="tool-result:" + permit.attempt_id,
+                result_ref=result_ref,
             )
         return result
 

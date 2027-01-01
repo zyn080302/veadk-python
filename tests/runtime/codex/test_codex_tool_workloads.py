@@ -23,7 +23,11 @@ from pathlib import Path
 
 import pytest
 
-from scripts.benchmark_codex_tools import bounded_batch_lookup
+from scripts.benchmark_codex_tools import (
+    _AGENT_INSTRUCTION,
+    bounded_batch_lookup,
+    instruction_metrics,
+)
 
 
 @pytest.mark.asyncio
@@ -122,7 +126,15 @@ def test_real_multi_turn_tool_workload(scenario, pool_size, tmp_path):
         ["warm"] * 2 if pool_size else ["resumed"] * 2
     )
     if pool_size:
-        assert all(r["developer_messages"] == 1 for r in rows)
+        # Codex can add native developer messages (for example permissions).
+        # Require one retained application instruction and unchanged complete
+        # developer content on *every* request, not a version-specific count.
+        requests = [request for row in rows for request in row["instruction_requests"]]
+        assert all(r["agent_instruction_occurrences"] == 1 for r in requests)
+        assert all(
+            r["developer_fingerprints"] == requests[0]["developer_fingerprints"]
+            for r in requests
+        )
     assert all(r["reset_warnings"] == 0 for r in rows)
     requests = 3 if scenario == "serial" else 2
     assert all(r["model_requests"] == requests for r in rows)
@@ -132,3 +144,17 @@ def test_real_multi_turn_tool_workload(scenario, pool_size, tmp_path):
     )
     assert report["peak_concurrency"] == (2 if scenario in {"parallel", "batch"} else 1)
     assert report["cleanup"] == {"pool_idle": 0, "bridge_processes": 0}
+
+
+@pytest.mark.parametrize("copies", [0, 1, 2])
+def test_instruction_measurement_detects_missing_and_duplicate_app_instructions(copies):
+    messages = [
+        {"role": "developer", "content": [{"text": "Synthetic native policy"}]},
+        {"role": "developer", "content": [{"text": _AGENT_INSTRUCTION * copies}]},
+        {"role": "user", "content": [{"text": _AGENT_INSTRUCTION}]},
+    ]
+    measurement = instruction_metrics(messages)
+    assert measurement["developer_messages"] == 2
+    assert measurement["agent_instruction_occurrences"] == copies
+    assert len(measurement["developer_fingerprints"]) == 2
+    assert _AGENT_INSTRUCTION not in json.dumps(measurement)

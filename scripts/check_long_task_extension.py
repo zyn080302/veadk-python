@@ -60,7 +60,8 @@ def verify_core(wheel: Path, expected_sha: str) -> None:
         sources = [
             name
             for name in names
-            if name.startswith("long_task_core/") and not name.endswith("/")
+            if name.startswith(("long_task_core/", "long_task_adapters/"))
+            and not name.endswith("/")
         ]
         if not sources:
             raise SystemExit("Core wheel has no implementation files")
@@ -73,16 +74,26 @@ def verify_core(wheel: Path, expected_sha: str) -> None:
             ):
                 raise SystemExit("Installed core files differ from delivered wheel")
         import long_task_core
+        import long_task_adapters.codex_responses
 
         expected_import = Path(
             installed.locate_file("long_task_core/__init__.py")
         ).resolve()
         if Path(long_task_core.__file__).resolve() != expected_import:
             raise SystemExit("Core import is shadowed by another source tree")
+        expected_adapter = Path(
+            installed.locate_file("long_task_adapters/codex_responses.py")
+        ).resolve()
+        if (
+            Path(long_task_adapters.codex_responses.__file__).resolve()
+            != expected_adapter
+        ):
+            raise SystemExit("Codex adapter import is shadowed by another source tree")
         installed_sources = {
             str(p)
             for p in (installed.files or ())
-            if str(p).startswith("long_task_core/") and not str(p).endswith(".pyc")
+            if str(p).startswith(("long_task_core/", "long_task_adapters/"))
+            and not str(p).endswith(".pyc")
         }
         if installed_sources != set(sources):
             raise SystemExit("Installed core contains unexpected or missing files")
@@ -101,10 +112,14 @@ def main() -> int:
         raise SystemExit(
             "C1_E2E_POSTGRES_DSN is required; PostgreSQL cannot be skipped"
         )
+    if not os.environ.get("VEADK_TEST_SIDECAR_COMMAND"):
+        raise SystemExit(
+            "VEADK_TEST_SIDECAR_COMMAND is required for installed process recovery"
+        )
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="veadk-long-task-gate-") as directory:
         report = Path(directory) / "junit.xml"
-        env = dict(os.environ, LITELLM_LOCAL_MODEL_COST_MAP="True")
+        env = dict(os.environ, LITELLM_LOCAL_MODEL_COST_MAP="True", CODEX_RUN_SMOKE="1")
         try:
             result = subprocess.run(
                 [
@@ -112,6 +127,9 @@ def main() -> int:
                     "-m",
                     "pytest",
                     "tests/extensions/harness/test_long_task_e2e.py",
+                    "tests/extensions/harness/test_codex_long_task_smoke.py",
+                    "tests/runtime/codex/test_process_launcher.py",
+                    "tests/extensions/harness/sidecar_runtime/test_process_supervisor_integration.py",
                     "-q",
                     "-p",
                     "no:xdist",
@@ -127,11 +145,11 @@ def main() -> int:
             raise SystemExit(
                 "Long-task E2E exceeded the 300-second gate deadline"
             ) from None
-        if result.returncode != 0 or not report.is_file():
-            raise SystemExit("Long-task E2E failed or produced no report")
-        if args.report:
+        if args.report and report.is_file():
             args.report.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(report, args.report)
+        if result.returncode != 0 or not report.is_file():
+            raise SystemExit("Long-task E2E failed or produced no report")
         cases = list(ET.parse(report).getroot().iter("testcase"))
         if not cases or any(
             case.find(tag) is not None

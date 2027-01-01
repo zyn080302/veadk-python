@@ -256,3 +256,66 @@ veadk agentkit invoke \
 ### Agent 主代码需要大改吗？
 
 通常不需要。创建 `Runner` 时增加 `plugins=build_harness_plugins(...)` 即可；工具、模型配置和 Agent 指令可以保持原有结构。
+
+## Codex Runtime 的本机进程守护
+
+`codex` extra 固定使用 `openai-codex==0.180.0` 及其配套 CLI。可选的 sidecar
+控制客户端通过本机 Unix socket 通信，不导入闭源 Harness SDK 或 service 包；
+sidecar runtime 需独立安装。
+
+```python
+from pathlib import Path
+import sys
+import time
+from veadk.extensions.harness.sidecar_runtime import (
+    HarnessSidecarConfig, start_harness_sidecar,
+)
+from veadk.extensions.harness.sidecar_runtime.component_catalog import PRODUCT_COMPONENT_ORDER
+
+config = HarnessSidecarConfig(
+    fail_open=False,
+    component_overrides={name: False for name in PRODUCT_COMPONENT_ORDER},
+    model_proxy={"enabled": False},
+    mcp_gateway={"enabled": False},
+    process_supervisor={"enabled": True},
+)
+# 生命周期所有者必须独立于被保护的 worker 存活。
+with start_harness_sidecar(config) as binding:
+    control = binding.process_supervisor
+    status = control.register({
+        "process_id": "agent-worker-1",
+        "argv": [sys.executable, str(Path("agent_worker.py").resolve())],
+        "cwd": str(Path.cwd()),
+        "env_names": ["PATH", "LANG"],
+        "max_restarts": 2,
+        "max_runtime_seconds": 900,
+        "backoff_seconds": 1,
+    })
+    # 在此上下文保持打开期间服务业务请求。
+    # 用户取消时调用 control.unregister("agent-worker-1")。
+    while status["state"] in {"starting", "running", "backoff"}:
+        time.sleep(0.1)
+        status = control.status("agent-worker-1")
+    print(status["state"])
+```
+
+worker 文件应已存在，并使用业务持久状态。所有进程代次共享首次注册的截止与
+重启上限。相同 ID 和启动信息的重复注册幂等，冲突信息拒绝。控制操作默认有
+3 秒总超时；回执丢失抛出 `ProcessControlUnknown`，应先用原 ID 调用 `status()`
+对账，不创建新 ID 重发可能已接受的启动请求。
+
+此入口守护可使用 `Agent(runtime="codex")` 的独立宿主。其标准输入输出不是
+可重连的 App Server 传输，单独注册 `codex app-server` 不会接续 SDK 原来的
+stdio 管道。宿主应恢复原 thread/task 身份、取消状态与剩余额度，先对账未知
+业务写入再继续。注册表目前保存在内存中，sidecar 自身崩溃需外层生命周期管理。
+不得将进程注册能力暴露给模型工具。
+
+Linux 支持用 `attach_pid` 和 pidfd 登记已有的同用户进程，其他平台明确拒绝
+收养；心跳丢失不能证明被收养的外部进程已退出。启用模型/MCP Guardrail 时，
+`fail_open=False` 会在 sidecar 退出后关闭转发，不会静默直连 Provider。
+单独启用进程守护不会同时获得模型预算和业务对账。
+
+验证入口为 `tests/extensions/harness/sidecar_runtime/test_process_supervisor.py`。
+将 `VEADK_TEST_SIDECAR_COMMAND` 指向独立安装的 runtime 可执行文件，再运行
+`test_process_supervisor_integration.py`，验证真实 IPC、SIGKILL 恢复、检查点保留、
+取消和共享截止。该套件使用本地 worker，不代表真实模型任务完成率。
