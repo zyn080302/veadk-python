@@ -43,6 +43,46 @@ def alive(pid):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process group contract")
+@pytest.mark.parametrize("denied_operation", ["probe", "signal", "persistent"])
+def test_group_cleanup_keeps_denied_state_unknown_and_bounded(
+    monkeypatch, denied_operation
+):
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    killpg = os.killpg
+    denied = []
+
+    def transient_permission_error(pid, signum):
+        assert pid == process.pid
+        should_deny = denied_operation == "persistent" or (
+            not denied and ((signum == 0) == (denied_operation == "probe"))
+        )
+        if should_deny:
+            denied.append(signum)
+            raise PermissionError("process group inspection or signal denied")
+        return killpg(pid, signum)
+
+    monkeypatch.setattr(os, "killpg", transient_permission_error)
+    started = time.monotonic()
+    try:
+        cleaned = process_launcher._cleanup(process)
+        assert denied
+        assert time.monotonic() - started < 2
+        if denied_operation == "persistent":
+            assert not cleaned
+            assert process.poll() is None
+        else:
+            assert cleaned
+            assert process.poll() is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=2)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group contract")
 @pytest.mark.parametrize("mode", ["normal", "terminate", "parent-killed"])
 def test_launcher_reaps_owned_group_and_keeps_unrelated_process(tmp_path, mode):
     child = tmp_path / "child.py"

@@ -32,6 +32,10 @@ def _group_alive(pid: int) -> bool:
         os.killpg(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # A denied probe cannot establish that the group is gone. Recheck
+        # within the existing cleanup window, then report unconfirmed cleanup.
+        return True
     return True
 
 
@@ -44,6 +48,10 @@ def _cleanup(process: subprocess.Popen) -> bool:
         except ProcessLookupError:
             process.poll()
             return process.returncode is not None
+        except PermissionError:
+            # A group can disappear while the kernel is processing a signal.
+            # Keep the outcome unknown until a later probe confirms absence.
+            pass
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             process.poll()
