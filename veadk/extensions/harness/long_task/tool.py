@@ -87,9 +87,16 @@ class LongTaskTool(BaseTool):
         try:
             func = getattr(self.delegate, "func", None)
             if isinstance(self.delegate, AgentTool):
+                from .delegation import run_agent_tool
+
                 with plugin.delegate_agent(binding, self.delegate.agent):
                     result = await _bounded(
-                        self.delegate.run_async(args=args, tool_context=tool_context),
+                        run_agent_tool(
+                            self.delegate,
+                            args=args,
+                            tool_context=tool_context,
+                            plugin=plugin,
+                        ),
                         remaining,
                         plugin,
                     )

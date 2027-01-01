@@ -90,9 +90,20 @@ AgentTools share the same root; unknown tool effects remain blocked until
 trusted reconciliation, and a closed delegation cannot authorize new sends.
 Rejected user-message persistence releases its invocation binding; late events
 cannot recreate a binding after the invocation has been cleaned up.
-`selected_agent_names` still limits which agents are protected. Remote A2A
-execution and arbitrary code that bypasses the public model/tool interfaces
-require a separate authenticated transport adapter and are not covered here.
+`selected_agent_names` still limits which agents are protected.
+
+For `AgentTool`, typed child error events and unresolved long-running calls
+remain `UNKNOWN` even when the native tool converts them to ordinary text.
+An invocation-local observer runs through ADK's plugin mechanism; disabling
+application plugin inheritance still omits those application callbacks. Normal
+answer text, including quoted error messages, is never used to classify effects.
+Calls resolved by a matching function response within the child run are accepted.
+Unknown outcomes require trusted reconciliation before any further dispatch.
+This also protects the local boundary of `AgentTool(RemoteVeAgent(...))` after
+an A2A response is lost. It does not cancel or supervise remote execution, share
+remote model-call allowances, or query a remote task automatically. Direct remote
+sub-agents and arbitrary code bypassing the guarded tool boundary still require
+a separate authenticated transport adapter.
 
 Custom `BaseLlm` implementations do not load the LiteLLM integration when bound
 or called. LiteLLM candidates load their adapter on demand and retain the same
