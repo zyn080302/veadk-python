@@ -133,6 +133,7 @@ def test_codex_physical_model_budget_and_history(tmp_path, mode):
                 backend.url,
                 mode,
             ],
+            cwd=tmp_path,
             env={"PATH": os.defpath, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
             capture_output=True,
             text=True,
