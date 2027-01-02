@@ -687,6 +687,9 @@ async def test_memory_store_evicts_lru_by_record_count(caplog, monkeypatch) -> N
     from veadk.runtime.codex import thread_store
 
     monkeypatch.setattr(thread_store.logger, "handlers", [caplog.handler])
+    # The parent may already carry pytest's capture handler. Capture each
+    # emitted record once while keeping the exact event-count assertion.
+    monkeypatch.setattr(thread_store.logger, "propagate", False)
     store = InMemoryThreadStore(max_records=3)
     for i in range(3):
         await store.save(

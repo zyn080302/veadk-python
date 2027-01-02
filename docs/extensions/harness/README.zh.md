@@ -307,8 +307,28 @@ worker 文件应已存在，并使用业务持久状态。所有进程代次共�
 此入口守护可使用 `Agent(runtime="codex")` 的独立宿主。其标准输入输出不是
 可重连的 App Server 传输，单独注册 `codex app-server` 不会接续 SDK 原来的
 stdio 管道。宿主应恢复原 thread/task 身份、取消状态与剩余额度，先对账未知
-业务写入再继续。注册表目前保存在内存中，sidecar 自身崩溃需外层生命周期管理。
-不得将进程注册能力暴露给模型工具。
+业务写入再继续。默认注册表保存在内存中。要在 Sidecar 重启后保留注册并重连
+原工作进程，使用支持这两项能力的 runtime，配置如下：
+
+```python
+process_supervisor = {
+    "enabled": True,
+    "state_directory": str(Path(".harness-process-state").resolve()),
+    "reconnectable_processes": True,
+}
+config = config.model_copy(update={
+    "process_supervisor": ProcessSupervisorConfig(**process_supervisor),
+})
+```
+
+从 `veadk.extensions.harness.sidecar_runtime` 导入 `ProcessSupervisorConfig`。
+使用私有、可写的状态目录；外层生命周期管理器重启 Sidecar 时复用该目录。
+VeADK 会核验 runtime 启动回执中的能力声明，缺失则启动失败，不会静默降级为
+内存注册。未启用时不发送新增的可选字段，兼容旧版 runtime。
+
+重连为每代工作进程增加一个本机托管进程，保留原截止和重启次数。它不会自行
+重启 Sidecar、重连原生 stdio，也不支持机器重启后的恢复。托管器也丢失时保留
+未知状态，不启动副本。不得将进程注册能力暴露给模型工具。
 
 Linux 支持用 `attach_pid` 和 pidfd 登记已有的同用户进程，其他平台明确拒绝
 收养；心跳丢失不能证明被收养的外部进程已退出。启用模型/MCP Guardrail 时，
@@ -318,4 +338,6 @@ Linux 支持用 `attach_pid` 和 pidfd 登记已有的同用户进程，其他�
 验证入口为 `tests/extensions/harness/sidecar_runtime/test_process_supervisor.py`。
 将 `VEADK_TEST_SIDECAR_COMMAND` 指向独立安装的 runtime 可执行文件，再运行
 `test_process_supervisor_integration.py`，验证真实 IPC、SIGKILL 恢复、检查点保留、
-取消和共享截止。该套件使用本地 worker，不代表真实模型任务完成率。
+取消和共享截止，还覆盖 Sidecar 重启后工作进程再异常退出、取消、到期，以及
+Sidecar 缺席期间已完成的状态认回。这些检查需要 runtime 实现所请求的持久注册
+和重连能力。该套件使用本地 worker，不代表真实模型任务完成率。

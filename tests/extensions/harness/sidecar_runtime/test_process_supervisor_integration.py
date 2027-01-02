@@ -122,6 +122,116 @@ def test_installed_runtime_budget_is_shared_across_process_generations(
     assert client.register(launch)["state"] == "expired"
 
 
+@pytest.mark.parametrize(
+    "ending", ["worker_kill", "cancel", "deadline", "completed_while_absent"]
+)
+def test_installed_runtime_reconnects_original_worker_after_sidecar_kill(
+    tmp_path, ending
+):
+    command = os.environ.get("VEADK_TEST_SIDECAR_COMMAND")
+    if not command:
+        pytest.skip("requires an independently installed reconnect-capable sidecar")
+    config = HarnessSidecarConfig(
+        fail_open=False,
+        runtime_command=shlex.split(command),
+        component_overrides={name: False for name in PRODUCT_COMPONENT_ORDER},
+        model_proxy={"enabled": False},
+        mcp_gateway={"enabled": False},
+        process_supervisor={
+            "enabled": True,
+            "state_directory": str(tmp_path / "registry"),
+            "reconnectable_processes": True,
+        },
+    )
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "from pathlib import Path\nimport os,time\n"
+        "with Path('starts').open('a') as f: f.write(os.environ['HARNESS_PROCESS_GENERATION']+'\\n')\n"
+        "while not Path('finish').exists(): time.sleep(.01)\n"
+        "with Path('completions').open('a') as f: f.write('completed\\n')\n"
+    )
+    launch = spec(
+        tmp_path,
+        argv=[sys.executable, str(worker)],
+        max_restarts=1,
+        max_runtime_seconds=1.5 if ending == "deadline" else 12,
+    )
+
+    def stopped(pid):
+        result = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        return result.returncode == 1 or (
+            result.returncode == 0 and result.stdout.strip().startswith("Z")
+        )
+
+    first = None
+    try:
+        with start_harness_sidecar(
+            config, process_env={"PATH": os.defpath}
+        ) as original:
+            first = original.process_supervisor.register(launch)
+            eventually(lambda: (tmp_path / "starts").exists())
+            original.process.kill()
+            assert original.process.wait(timeout=2) == -signal.SIGKILL
+        if ending == "completed_while_absent":
+            (tmp_path / "finish").touch()
+            eventually(lambda: (tmp_path / "completions").exists())
+        with start_harness_sidecar(
+            config, process_env={"PATH": os.defpath}
+        ) as restored:
+            client = restored.process_supervisor
+            current = client.status(launch["process_id"])
+            assert current["generation"] == first["generation"] == 1
+            assert current["remaining_seconds"] < first["remaining_seconds"]
+            if ending == "worker_kill":
+                assert current["pid"] == first["pid"]
+                os.kill(current["pid"], signal.SIGKILL)
+                eventually(
+                    lambda: (tmp_path / "starts").read_text().splitlines() == ["1", "2"]
+                )
+                (tmp_path / "finish").touch()
+            elif ending == "cancel":
+                assert client.unregister(launch["process_id"])["state"] == "cancelled"
+            terminal = (
+                "cancelled"
+                if ending == "cancel"
+                else "expired"
+                if ending == "deadline"
+                else "completed"
+            )
+            final = eventually(
+                lambda: (
+                    s
+                    if (s := client.status(launch["process_id"]))["state"] == terminal
+                    else None
+                )
+            )
+            expected_restarts = 1 if ending == "worker_kill" else 0
+            assert final["restarts"] == expected_restarts
+            assert (tmp_path / "starts").read_text().splitlines() == (
+                ["1", "2"] if expected_restarts else ["1"]
+            )
+            if terminal == "completed":
+                assert final["last_exit_code"] == 0
+                assert (tmp_path / "completions").read_text().splitlines() == [
+                    "completed"
+                ]
+            else:
+                assert not (tmp_path / "completions").exists()
+            eventually(lambda: stopped(final["pid"]))
+            assert client.register(launch)["state"] == terminal
+    finally:
+        if first is not None and not stopped(first["pid"]):
+            try:
+                os.kill(first["pid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 @pytest.mark.codex_smoke
 def test_installed_runtime_restores_real_codex_host_session(binding, tmp_path):
     """Sidecar relaunches the host; VeADK restores its durable Codex session.

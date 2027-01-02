@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
@@ -34,6 +35,7 @@ from google.genai import types
 from .config import LongTaskConfig
 
 _ACTIVE = ContextVar("veadk_long_task_binding", default=None)
+_DELEGATION = ContextVar("veadk_long_task_delegation", default=None)
 
 
 def _fingerprint(value):
@@ -59,6 +61,24 @@ class _Binding:
     invocation_id: str
     revision: int = 0
     materials: list = field(default_factory=list)
+
+
+@dataclass
+class _Delegation:
+    plugin: object
+    parent: _Binding
+    outer: _Delegation | None = None
+    invocations: set = field(default_factory=set)
+    active: bool = True
+
+    @property
+    def is_active(self):
+        scope = self
+        while scope is not None:
+            if not scope.active:
+                return False
+            scope = scope.outer
+        return True
 
 
 class LongTaskPlugin(BasePlugin):
@@ -134,6 +154,15 @@ class LongTaskPlugin(BasePlugin):
         )
 
     def _ensure_binding(self, context):
+        delegation = _DELEGATION.get()
+        if delegation is not None and delegation.plugin is self:
+            if not delegation.is_active:
+                raise self.core.ContractError(self.core.ErrorCode.STOPPED)
+            if (
+                self._identity(context.user_id) != delegation.parent.identity
+                or context.session.app_name != delegation.parent.app
+            ):
+                raise self.core.ContractError(self.core.ErrorCode.FORBIDDEN)
         binding = self._bindings.get(context.invocation_id)
         if binding is not None:
             if (binding.identity, binding.app, binding.session) != (
@@ -145,6 +174,14 @@ class LongTaskPlugin(BasePlugin):
             return binding
         identity = self._identity(context.user_id)
         app, session = context.session.app_name, context.session.id
+        if delegation is not None and delegation.plugin is self:
+            # AgentTool creates a scratch session and a new invocation. Those
+            # are not authority to mint a new task, deadline or call allowance.
+            task = self.check_pending(delegation.parent)
+            binding = _Binding(identity, task, app, session, context.invocation_id)
+            self._bindings[context.invocation_id] = binding
+            delegation.invocations.add(context.invocation_id)
+            return binding
         try:
             task = self._task(identity, app, session)
         except self.core.ContractError as error:
@@ -187,12 +224,47 @@ class LongTaskPlugin(BasePlugin):
         return binding
 
     def current(self):
+        delegation = _DELEGATION.get()
+        if (
+            delegation is not None
+            and delegation.plugin is self
+            and not delegation.is_active
+        ):
+            raise self.core.ContractError(self.core.ErrorCode.STOPPED)
         active = _ACTIVE.get()
         if active is None or active[0] is not self:
             raise RuntimeError(
                 "Long-task sender used outside an authenticated Runner invocation"
             )
         return active[1]
+
+    @contextmanager
+    def delegate_agent(self, binding, agent):
+        """Scope an in-process AgentTool to its caller's authenticated task."""
+        self.check_pending(binding)
+        self.bind_agent(agent)
+        delegation = _Delegation(self, binding, outer=_DELEGATION.get())
+        token = _DELEGATION.set(delegation)
+        active = _ACTIVE.set((self, binding, agent.name))
+        try:
+            yield
+        finally:
+            delegation.active = False
+            for invocation_id in delegation.invocations:
+                self._bindings.pop(invocation_id, None)
+            _ACTIVE.reset(active)
+            _DELEGATION.reset(token)
+
+    def binding_for_tool(self, context):
+        """Authenticate tools in normal invocations and scoped scratch runs."""
+        delegation = _DELEGATION.get()
+        if context.invocation_id not in self._bindings and (
+            delegation is None or delegation.plugin is not self
+        ):
+            raise RuntimeError(
+                "Tool used outside an authenticated long-task invocation"
+            )
+        return self._ensure_binding(context)
 
     def refresh(self, binding):
         binding.task = self.store.get_task(binding.identity, binding.task.task_id)
@@ -240,6 +312,13 @@ class LongTaskPlugin(BasePlugin):
         max_output_tokens=None,
     ):
         c = self.core
+        delegation = _DELEGATION.get()
+        if (
+            delegation is not None
+            and delegation.plugin is self
+            and not delegation.is_active
+        ):
+            raise c.ContractError(c.ErrorCode.STOPPED)
         task = self.check_pending(binding, operation_id)
         active = _ACTIVE.get()
         owner = agent_name or (active[2] if active and len(active) > 2 else "")
@@ -306,6 +385,12 @@ class LongTaskPlugin(BasePlugin):
                 execution_epoch=task.execution_epoch,
                 control_revision=task.control_revision,
             )
+        for invocation_id, candidate in tuple(self._bindings.items()):
+            if (
+                candidate.identity == binding.identity
+                and candidate.task.task_id == task.task_id
+            ):
+                self._bindings.pop(invocation_id, None)
 
     def save_text(self, binding, text, role, *, material_id=None, source_ref=None):
         if not text:
@@ -390,8 +475,7 @@ class LongTaskPlugin(BasePlugin):
         from google.adk.agents.llm_agent import LlmAgent
         from google.adk.tools.base_tool import BaseTool
         from google.adk.tools.function_tool import FunctionTool
-        from .model import LongTaskModel
-        from .litellm import prepare_candidate
+        from .model import LongTaskModel, prepare_model_candidate
         from .tool import LongTaskTool, LongTaskToolset
         from google.adk.tools.base_toolset import BaseToolset
 
@@ -421,13 +505,15 @@ class LongTaskPlugin(BasePlugin):
                 else:
                     candidates = (delegate,)
                 candidates = tuple(
-                    prepare_candidate(item) for item in (model_candidates or candidates)
+                    prepare_model_candidate(item)
+                    for item in (model_candidates or candidates)
                 )
                 agent.model = LongTaskModel(
                     model=candidates[0].model,
                     delegate=candidates[0],
                     candidates=candidates,
                     plugin=self,
+                    agent_name=agent.name,
                 )
             wrapped = []
             for tool in agent.tools:
@@ -464,7 +550,13 @@ class LongTaskPlugin(BasePlugin):
 
     async def on_user_message_callback(self, *, invocation_context, user_message):
         binding = self._ensure_binding(invocation_context)
-        self.save_text(binding, _visible_text(user_message), "user")
+        try:
+            self.save_text(binding, _visible_text(user_message), "user")
+        except BaseException:
+            # Setup hooks can fail before a host enters its run lifecycle.
+            # Do not leave a rejected invocation available to tool callbacks.
+            self._bindings.pop(invocation_context.invocation_id, None)
+            raise
 
     async def before_run_callback(self, *, invocation_context):
         binding = self._ensure_binding(invocation_context)
@@ -485,6 +577,9 @@ class LongTaskPlugin(BasePlugin):
 
     async def on_event_callback(self, *, invocation_context, event):
         if not event.partial:
+            if invocation_context.invocation_id not in self._bindings:
+                # Late/abort events cannot reopen an invocation after cleanup.
+                return
             binding = self._ensure_binding(invocation_context)
             text = _visible_text(event.content)
             if text:
@@ -505,10 +600,14 @@ class LongTaskPlugin(BasePlugin):
                     )
 
     async def on_run_error_callback(self, *, invocation_context, error):
-        if isinstance(error, asyncio.CancelledError):
-            binding = self._bindings.get(invocation_context.invocation_id)
-            if binding:
-                self.cancel(binding)
+        try:
+            if isinstance(error, asyncio.CancelledError):
+                binding = self._bindings.get(invocation_context.invocation_id)
+                if binding:
+                    self.cancel(binding)
+        finally:
+            self._bindings.pop(invocation_context.invocation_id, None)
+            _ACTIVE.set(None)
 
     async def after_run_callback(self, *, invocation_context):
         self._bindings.pop(invocation_context.invocation_id, None)

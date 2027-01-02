@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _MAX_MESSAGE = 65536
 
@@ -40,6 +40,30 @@ class ProcessSupervisorConfig(BaseModel):
     allowed_env_names: list[str] = Field(
         default_factory=lambda: ["HOME", "LANG", "PATH", "TMPDIR"]
     )
+    state_directory: str | None = None
+    reconnectable_processes: bool = False
+
+    @model_validator(mode="after")
+    def validate_state_directory(self):
+        if self.state_directory is not None and (
+            not self.enabled
+            or not os.path.isabs(self.state_directory)
+            or "\0" in self.state_directory
+        ):
+            raise ValueError("invalid process state directory")
+        if self.reconnectable_processes and self.state_directory is None:
+            raise ValueError("process reconnection requires a durable registry")
+        return self
+
+    def runtime_payload(self) -> dict[str, Any]:
+        # Older services reject unknown fields. Send opt-in capabilities only
+        # when enabled, including when False was explicitly supplied.
+        return self.model_dump(
+            exclude_none=True,
+            exclude=set()
+            if self.reconnectable_processes
+            else {"reconnectable_processes"},
+        )
 
     @field_validator("allowed_env_names")
     @classmethod

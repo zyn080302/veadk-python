@@ -171,7 +171,7 @@ class HarnessSidecarConfig(SidecarConfigModel):
         }
 
         if self.process_supervisor.enabled:
-            payload["process_supervisor"] = self.process_supervisor.model_dump()
+            payload["process_supervisor"] = self.process_supervisor.runtime_payload()
             if not plan.enabled:
                 payload.pop("resolved_plan")
         return payload
@@ -443,8 +443,8 @@ def sidecar_config_to_env(
         "HARNESS_MCP_PRESETS": ",".join(config.mcp_gateway.presets),
     }
     if config.process_supervisor.enabled:
-        env["HARNESS_PROCESS_SUPERVISOR_CONFIG"] = (
-            config.process_supervisor.model_dump_json()
+        env["HARNESS_PROCESS_SUPERVISOR_CONFIG"] = json.dumps(
+            config.process_supervisor.runtime_payload()
         )
     if config.runtime_version is not None:
         env["HARNESS_SIDECAR_RUNTIME_VERSION"] = config.runtime_version

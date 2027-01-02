@@ -40,15 +40,17 @@ a model cannot extend a task by asking for another key.
 `LongTaskConfig()` is disabled. The defaults when enabled are 64 physical model
 calls, 128 physical tool calls, 4096 output tokens per
 call, a 3600-second root deadline, 60-second request deadline, 20-second stream
-idle timeout, two maximum model attempts, and a 32768-token context window.
-Invalid or contradictory settings are rejected. Input admission uses UTF-8 byte
-counts as a conservative token upper bound; provider usage, when present, settles
-actual cumulative token accounting. This is not a model-specific exact tokenizer.
+idle timeout, and two maximum model attempts. `context_window_tokens` retains
+its default of 32768 solely for loading saved recovery material; it does not
+limit or trim live native history. Recovery material selection uses UTF-8 byte
+counts as a conservative token upper bound. Provider usage, when present, settles
+actual cumulative token accounting; byte counts are not an exact tokenizer.
 
 Cumulative tokens and costs are observations, not hard admission limits. The
 legacy `max_tokens` configuration remains readable but does not constrain the
 per-call output cap or stop later requests. Codex uses its native compaction;
 the extension does not add summary calls, summary prompts or compaction retries.
+The ordinary ADK model adapter also preserves the native request history.
 
 `codex_recovery_directory` defaults to `.codex/long-task/codex-owners`. Keep this
 private local directory across supervised restarts. A process-held OS lock proves
@@ -78,6 +80,35 @@ wraps selected LlmAgent models and concrete tools/toolsets at their public send
 and execution interfaces. For Workflow nodes outside `sub_agents`, call
 `extension.bind_agent(agent)` on each selected LlmAgent before constructing the
 Workflow. Use `selected_agent_names=("research", "writer")` to scope the feature.
+
+In-process `AgentTool` delegation also inherits the caller's root task, call
+allowance, cancellation and original deadline. Its temporary session does not
+create a fresh allowance. This applies with `include_plugins=True` or `False`;
+the latter still omits other native plugin callbacks. The extension wraps the
+selected child model and tools without changing their schemas. Nested local
+AgentTools share the same root; unknown tool effects remain blocked until
+trusted reconciliation, and a closed delegation cannot authorize new sends.
+Rejected user-message persistence releases its invocation binding; late events
+cannot recreate a binding after the invocation has been cleaned up.
+`selected_agent_names` still limits which agents are protected.
+
+For `AgentTool`, typed child error events and unresolved long-running calls
+remain `UNKNOWN` even when the native tool converts them to ordinary text.
+An invocation-local observer runs through ADK's plugin mechanism; disabling
+application plugin inheritance still omits those application callbacks. Normal
+answer text, including quoted error messages, is never used to classify effects.
+Calls resolved by a matching function response within the child run are accepted.
+Unknown outcomes require trusted reconciliation before any further dispatch.
+This also protects the local boundary of `AgentTool(RemoteVeAgent(...))` after
+an A2A response is lost. It does not cancel or supervise remote execution, share
+remote model-call allowances, or query a remote task automatically. Direct remote
+sub-agents and arbitrary code bypassing the guarded tool boundary still require
+a separate authenticated transport adapter.
+
+Custom `BaseLlm` implementations do not load the LiteLLM integration when bound
+or called. LiteLLM candidates load their adapter on demand and retain the same
+physical-send, retry and timeout controls. This avoids unrelated provider
+initialization in custom-model applications without changing their tool schemas.
 
 Managed Sidecar can coexist with the new independent plugin. The old
 `harness_long_run_control_plugin` guidance plugin is removed when long-task mode
@@ -139,13 +170,12 @@ rechecks the remaining time immediately before dispatch. If a consumed permit
 expires before dispatch, its quota remains conservatively charged, but the
 confirmed not-dispatched receipt is excluded from physical-call metrics.
 
-Every actual model call selects bounded context using the independent core.
-System instructions remain outside historical selection; the initial goal,
-latest user request, latest message group and complete tool-call/result groups
-are protected. A required group that cannot fit fails admission. Do not attach an
-unscoped LLM compactor: an out-of-invocation model send is rejected. Native history
-is retained while the model sees the selected view; no new summary-model cost is
-introduced.
+Every actual model call preserves the native request contents, including tool
+calls and results. The stability adapter does not drop old message groups,
+apply its own input window, or summarize history. Native runtime/provider input
+limits still apply. Saved recovery material has separate storage and loading
+bounds; those bounds never trim an already available native conversation.
+Do not attach an unscoped LLM compactor: an out-of-invocation model send is rejected.
 
 ## Codex runtime
 
@@ -254,8 +284,8 @@ tool completes, the adapter persists its JSON result (at most 65,536 UTF-8 bytes
 with a source reference before the next model request. The same host filter is
 applied with role `tool`; rejected, unsupported and oversized results have an
 explicit omission marker. This limit bounds recovery storage, not live model
-input: an oversized required tool pair still fails context admission without
-silently truncating its result. A conservative default refuses recognizable credential assignments
+input: the stability adapter forwards complete native tool results and leaves
+input limits to the runtime/provider. A conservative default refuses recognizable credential assignments
 and private-key markers. That heuristic is not a universal credential scrubber;
 the host remains responsible for authorizing persisted material. Previously
 confirmed public text remains available after later model/tool failures, but
@@ -307,7 +337,7 @@ business-success claim. `receipts(...)` returns the persisted attempts for audit
 | Trusted root task and identity | Automatic, explicit host task-key boundary |
 | Atomic call allowance and deadline | At each physical sender/tool boundary; tokens/cost observed |
 | Persistent SQLite/PostgreSQL state | Automatic, separately configured task store |
-| Bounded context/material provenance | Automatic text material + core group selection |
+| Recovery material provenance | Authorized saved material; native request history is preserved |
 | Finite model retry and output/stream limits | Automatic; custom senders must honor caps |
 | Tool dispatch/receipt and unknown-effect gate | Automatic; trusted reconciliation is explicit |
 | Instance/session recovery | Public `restore_session` before Runner admission |
