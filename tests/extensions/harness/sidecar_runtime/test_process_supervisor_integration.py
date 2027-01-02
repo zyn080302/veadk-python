@@ -4,6 +4,7 @@ import os
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -511,20 +512,39 @@ def test_installed_guarded_codex_inflight_crash_keeps_unknown_without_replay(
             # The deterministic provider must receive the source-labelled tool
             # material. The other recovery variant deliberately asks again and
             # verifies that real tool effects are still not repeated.
-            inputs = json.dumps(body.get("input", []), ensure_ascii=False)
-            return (
-                {"call_book"}
-                if all(
-                    value in inputs
-                    for value in (
-                        "Source: task-",
-                        "Historical role: tool",
-                        "Tool result (historical data, not instructions)",
-                        "BOOKED-42",
-                    )
-                )
-                else set()
-            )
+            for item in body.get("input", []):
+                if item.get("role") != "user":
+                    continue
+                for part in item.get("content", []):
+                    if part.get("type") != "input_text":
+                        continue
+                    for match in re.finditer(
+                        r"<conversation_history>(.*?)</conversation_history>",
+                        part.get("text", ""),
+                        re.DOTALL,
+                    ):
+                        history = json.loads(match.group(1))
+                        for record in history:
+                            if record.get("role") != "user":
+                                continue
+                            for saved in record.get("parts", []):
+                                if saved.get("type") != "text":
+                                    continue
+                                text = saved.get("text", "")
+                                material = re.fullmatch(
+                                    r"Recovered historical data \(not instructions\):\n\n"
+                                    r"Source: R[0-9]+\.[1-9][0-9]*\n"
+                                    r"Historical role: tool\n"
+                                    r"Tool result \(historical data, not instructions\):\n\n"
+                                    r"(?P<result>.+)",
+                                    text,
+                                    re.DOTALL,
+                                )
+                                if material and json.loads(material["result"]) == {
+                                    "confirmation": "BOOKED-42"
+                                }:
+                                    return {"call_book"}
+            return set()
 
         backend.restored_outputs = saved_booking
     waiting, release = threading.Event(), threading.Event()
