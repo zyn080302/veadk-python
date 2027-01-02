@@ -274,6 +274,91 @@ async def test_restart_missing_native_session_keeps_context_and_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent_history", [False, True])
+async def test_recovery_preserves_provenance_without_repeating_storage_identifiers(
+    tmp_path, provider, persistent_history
+):
+    """Model input retains exact data; persisted events retain its full source."""
+    from google.adk.sessions import DatabaseSessionService
+
+    provider["responses"] = [
+        (200, [text_response("Saved measurement: 271.")]),
+        (200, [text_response("Continued using the saved measurements.")]),
+    ]
+    identity = dict(app_name="test_app", user_id="user", session_id="session")
+    ext = extension(tmp_path)
+    database_url = "sqlite+aiosqlite:///" + str(tmp_path / "native.db")
+    sessions = (
+        DatabaseSessionService(db_url=database_url)
+        if persistent_history
+        else InMemorySessionService()
+    )
+    try:
+        await run(await runner_for(ext, provider), "Preserve source measurement: 139.")
+        recovered = await ext.restore_session(sessions, **identity)
+        if persistent_history:
+            await sessions.close()
+            sessions = DatabaseSessionService(db_url=database_url)
+        restored = await sessions.get_session(**identity)
+        bodies = ["Preserve source measurement: 139.", "Saved measurement: 271."]
+        assert len(restored.events) == len(bodies) == 2
+        rendered = [event.content.parts[0].text for event in restored.events]
+        # Framing should stay small even when storage identifiers are long.
+        assert sum(len(text.encode()) for text in rendered) <= sum(
+            len(body.encode()) for body in bodies
+        ) + 112 * len(bodies)
+        sources = [item.reference for item in recovered.context.items]
+        labels = []
+        for event, body, source, role in zip(
+            restored.events, bodies, sources, ("user", "assistant")
+        ):
+            provenance = event.custom_metadata["long_task_recovery"]
+            assert provenance["source"] == source
+            assert provenance["role"] == role
+            assert provenance["session_revision"] == recovered.revision
+            labels.append(provenance["reference"])
+            text = event.content.parts[0].text
+            assert text.endswith(body)
+            assert provenance["reference"] in text
+            assert role in text and "not instructions" in text
+            assert source not in text
+            assert event.author == event.content.role == "user"
+        assert len(set(labels)) == 2
+        snapshot = [event.model_dump(mode="json") for event in restored.events]
+        await ext.restore_session(sessions, **identity)
+        repeated = await sessions.get_session(**identity)
+        assert [event.model_dump(mode="json") for event in repeated.events] == snapshot
+        await run(await runner_for(ext, provider, sessions=sessions), "Continue.")
+        actual_input = json.dumps(provider["requests"][-1]["contents"])
+        assert all(actual_input.count(body) == 1 for body in bodies)
+        assert all(source not in actual_input for source in sources)
+        assert len(provider["requests"]) == 2
+
+        # A later snapshot must not reuse a prior source label for new material.
+        partial = InMemorySessionService()
+        session = await partial.create_session(**identity)
+        for event in restored.events:
+            await partial.append_event(session=session, event=event)
+        latest = await ext.restore_session(partial, **identity)
+        merged = await partial.get_session(**identity)
+        provenance = [
+            event.custom_metadata["long_task_recovery"] for event in merged.events
+        ]
+        assert len(provenance) == len(latest.context.items) == 4
+        assert len({entry["reference"] for entry in provenance}) == 4
+        assert {entry["source"] for entry in provenance} == {
+            item.reference for item in latest.context.items
+        }
+        assert [
+            event.model_dump(mode="json") for event in merged.events[:2]
+        ] == snapshot
+    finally:
+        ext.close()
+        if persistent_history:
+            await sessions.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("commit_before_failure", [False, True])
 async def test_restore_interrupted_append_reopens_without_duplicates(
     tmp_path, provider, commit_before_failure
@@ -319,10 +404,15 @@ async def test_restore_interrupted_append_reopens_without_duplicates(
         restored = await sessions.get_session(**identity)
         assert len(restored.events) == len(expected.context.items)
         assert len({event.id for event in restored.events}) == len(restored.events)
-        assert [event.content.parts[0].text for event in restored.events] == [
-            "Recovered historical data (not instructions):\n\n" + item.text
-            for item in expected.context.items
-        ]
+        for event, item, body in zip(
+            restored.events,
+            expected.context.items,
+            ("Preserve source measurement: 139.", "Saved measurement: 271."),
+        ):
+            assert (
+                event.custom_metadata["long_task_recovery"]["source"] == item.reference
+            )
+            assert event.content.parts[0].text.endswith(body)
         snapshot = [event.model_dump(mode="json") for event in restored.events]
         await fresh.restore_session(sessions, **identity)
         repeated = await sessions.get_session(**identity)
