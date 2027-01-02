@@ -248,6 +248,13 @@ crash. Restoration merges source-bound missing records into that session as well
 Original material roles are retained; native event/call identities and stable
 restore-event IDs avoid duplicating already persisted history on repeated restore.
 
+Restored event `custom_metadata["long_task_recovery"]` retains the full durable
+source, historical role, session revision and short reference. Model input uses
+that short reference and the original stored text, marked as historical data,
+so long storage identifiers do not repeat on every subsequent request. This does
+not summarize or compress the source text. The underlying SessionService must
+preserve event metadata for provenance to survive a later process restart.
+
 Hosts that read a session before invoking Runner must also perform this lookup
 before returning a missing-session error. Pass the underlying native service to
 avoid recursively calling a recovery wrapper. Restoration is not authorization:
